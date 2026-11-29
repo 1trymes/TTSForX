@@ -36,7 +36,7 @@ const READY_TIMEOUT_MS = 600_000;
 const GENERATION_INACTIVITY_TIMEOUT_MS = 45_000;
 // Release resident WebGPU/ONNX sessions after sustained inactivity while
 // keeping downloaded weights in Cache Storage so the next tap restarts fast.
-const DEFAULT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
+const DEFAULT_IDLE_UNLOAD_MS = 20 * 60 * 1000;
 
 export class TtsWorkerHost {
   private worker: Worker | null = null;

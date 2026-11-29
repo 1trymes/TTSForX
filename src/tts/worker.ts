@@ -48,6 +48,13 @@ type MsgOut =
       length: number;
       wordCues: WordCue[];
       aligned: boolean;
+      pendingAlignment?: boolean;
+    }
+  | {
+      type: 'audio-cues';
+      id: number;
+      index: number;
+      wordCues: WordCue[];
     }
   | {
       type: 'audio-done';
@@ -129,11 +136,23 @@ async function runGenerate(msg: {
   language: string;
   steps: number;
   align: boolean;
+  streamAudioFirst: boolean;
   startChunk: number;
   maxChunks: number | null;
   epoch: number;
 }): Promise<void> {
-  const { id, text, voice, language, steps, align, startChunk, maxChunks, epoch } = msg;
+  const {
+    id,
+    text,
+    voice,
+    language,
+    steps,
+    align,
+    streamAudioFirst,
+    startChunk,
+    maxChunks,
+    epoch,
+  } = msg;
   if (!text.trim()) {
     send({ type: 'error', id, message: 'No text to read.' });
     return;
@@ -177,6 +196,60 @@ async function runGenerate(msg: {
     }
 
     const samples = audio.samples;
+
+    // For interactive playback with captions enabled, emit audio immediately
+    // so sound starts without waiting for Whisper Tiny, then send the exact
+    // audio-grounded word cues as soon as alignment completes.
+    if (align && streamAudioFirst) {
+      const alignSamples = new Float32Array(samples);
+      send(
+        {
+          type: 'audio-chunk',
+          id,
+          index,
+          total: chunks.length,
+          text: chunkText,
+          samples,
+          sampleRate: audio.sampleRate,
+          length: samples.length,
+          wordCues: [],
+          aligned: false,
+          pendingAlignment: true,
+        },
+        [samples.buffer as ArrayBuffer],
+      );
+
+      try {
+        const wordCues = await alignWordsToAudio(
+          chunkText,
+          alignSamples,
+          audio.sampleRate,
+          language,
+          (stage) => {
+            send({
+              type: 'loading',
+              device: DEVICE,
+              model: WORD_ALIGNER_MODEL,
+              stage,
+            });
+          },
+          () => cancelled(epoch),
+        );
+        throwIfCancelled(epoch);
+        send({
+          type: 'audio-cues',
+          id,
+          index,
+          wordCues,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message === 'cancelled') throw error;
+        debugHandledFailure('async word alignment failed', error);
+      }
+      continue;
+    }
+
     const wordCues = align
       ? await alignWordsToAudio(
           chunkText,
@@ -261,6 +334,7 @@ self.onmessage = (event: MessageEvent) => {
     language: normalizeTtsLanguage(msg.language ?? SUPERTONIC3_LANGUAGE),
     steps: normalizeGenerationSteps(msg.steps),
     align: msg.align !== false,
+    streamAudioFirst: msg.streamAudioFirst === true,
     startChunk: Math.max(0, Number(msg.startChunk) || 0),
     maxChunks:
       msg.maxChunks != null && Number(msg.maxChunks) > 0

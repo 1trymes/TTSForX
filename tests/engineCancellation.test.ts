@@ -211,4 +211,59 @@ describe('speculative generation cancellation', () => {
     receive({ type: 'error', id: second.id, message: 'cancelled' });
     await alignedReq;
   });
+
+  it('emits audio immediately when pendingAlignment is true and attaches word cues asynchronously', async () => {
+    const receivedChunks: number[] = [];
+    const receivedCues: Array<{ index: number; count: number }> = [];
+    const req = engine.synthesize('fast start', {
+      silent: false,
+      align: true,
+      onChunk: (_samples, _rate, index) => receivedChunks.push(index),
+      onCues: (index, cues) => receivedCues.push({ index, count: cues.length }),
+    });
+    await flush();
+    receive({ type: 'offscreen-ready' });
+    await flush();
+    const msg = sent.at(-1)!;
+    expect(msg).toMatchObject({
+      type: 'generate',
+      align: true,
+      streamAudioFirst: true,
+    });
+
+    const { encodePcm16Base64 } = await import('../src/tts/pcmTransport');
+    const encoded = encodePcm16Base64(new Float32Array(44_100).fill(0.1));
+    receive({
+      type: 'audio-chunk',
+      id: msg.id,
+      index: 0,
+      total: 1,
+      text: 'fast start',
+      samples: encoded,
+      encoding: 'pcm-s16le-base64',
+      length: 44_100,
+      sampleRate: 44_100,
+      wordCues: [],
+      aligned: false,
+      pendingAlignment: true,
+    });
+    expect(receivedChunks).toEqual([0]);
+    expect(receivedCues).toEqual([]);
+
+    receive({
+      type: 'audio-cues',
+      id: msg.id,
+      index: 0,
+      wordCues: [
+        { start: 0.05, end: 0.4 },
+        { start: 0.45, end: 0.9 },
+      ],
+    });
+    expect(receivedCues).toEqual([{ index: 0, count: 2 }]);
+
+    receive({ type: 'audio-done', id: msg.id, complete: true, total: 1 });
+    const out = await req;
+    expect(out.aligned).toBe(true);
+    expect(out.wordCues[0]).toHaveLength(2);
+  });
 });

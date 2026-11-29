@@ -534,11 +534,21 @@ export async function loadSupertonic3(
   }
 
   const sessions: Session[] = [];
+  let nextBytesPromise: Promise<Uint8Array> | null = loadModelBytes(
+    MODEL_FILES[0].name,
+    MODEL_FILES[0].bytes,
+  );
   try {
     for (let i = 0; i < MODEL_FILES.length; i++) {
       const file = MODEL_FILES[i]!;
       onModel?.(file.name, i + 1, MODEL_FILES.length);
-      const bytes = await loadModelBytes(file.name, file.bytes);
+      const bytes = await nextBytesPromise!;
+      // Pipeline reading the next ONNX graph from Cache Storage while WebGPU
+      // compiles the current session, keeping at most one extra buffer in flight.
+      const upcoming = MODEL_FILES[i + 1];
+      nextBytesPromise = upcoming
+        ? loadModelBytes(upcoming.name, upcoming.bytes)
+        : null;
       sessions.push(
         await ort.InferenceSession.create(bytes, {
           executionProviders: ['webgpu'],
@@ -551,6 +561,7 @@ export async function loadSupertonic3(
       );
     }
   } catch (error) {
+    void nextBytesPromise?.catch(() => {});
     await Promise.allSettled(sessions.map((session) => session.release()));
     throw error;
   }

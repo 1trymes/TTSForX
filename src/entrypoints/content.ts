@@ -55,7 +55,7 @@ import {
   stopWordPicker,
 } from '../ui/wordPicker';
 import { startObserver, scheduleScan } from '../x/observer';
-import { readingLanguage } from '../x/textRoot';
+import { ownShowMoreControl, readingLanguage } from '../x/textRoot';
 
 export default defineContentScript({
   matches: ['https://x.com/*', 'https://twitter.com/*'],
@@ -568,10 +568,7 @@ export default defineContentScript({
           article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn') ??
           pickerRequest.button;
         try {
-          const needsExpand =
-            article.querySelector(
-              '[data-testid="tweet-text-show-more-link"]',
-            ) !== null;
+          const needsExpand = ownShowMoreControl(article) !== null;
           if (needsExpand) setButtonState(liveButton, 'loading', 0);
           const text = needsExpand
             ? await extractFullTweetText(article)

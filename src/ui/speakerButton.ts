@@ -9,7 +9,7 @@
 import { debugHandledFailure } from '../diagnostics';
 import { hasSpeakableText } from '../tts/prepareText';
 import { MARKED_ATTR, SELECTORS } from '../x/selectors';
-import { readingTextRoots } from '../x/textRoot';
+import { ownShowMoreControl, readingTextRoots } from '../x/textRoot';
 import { omitLinkedText } from './domWordMap';
 import { closePopover, openSettingsPopover } from './settingsPopover';
 import { paintTtsxRoot, syncActionIconAppearance } from './theme';
@@ -198,7 +198,7 @@ function primaryTweetTextNodes(article: HTMLElement): HTMLElement[] {
 }
 
 function showMoreControl(article: HTMLElement): HTMLElement | null {
-  return article.querySelector<HTMLElement>(SELECTORS.showMore);
+  return ownShowMoreControl(article);
 }
 
 /**

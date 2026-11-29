@@ -86,6 +86,16 @@ export function primaryReadingTextRoot(
   return readingTextRoots(article)[0] ?? null;
 }
 
+/** Return the owning post's Show More control, ignoring controls inside quote cards. */
+export function ownShowMoreControl(article: HTMLElement): HTMLElement | null {
+  for (const control of article.querySelectorAll<HTMLElement>(
+    SELECTORS.showMore,
+  )) {
+    if (!isForeignTextRoot(control, article)) return control;
+  }
+  return null;
+}
+
 /**
  * Resolve the BCP-47 `lang` declared on the owning post's reading surface,
  * never crossing into a nested quote card.

@@ -177,4 +177,23 @@ describe('X post layouts', () => {
     mountSpeakerButton(article);
     expect(article.querySelector('.ttsx-speaker-btn')).toBeNull();
   });
+
+  it('ignores a Show More button inside a quoted post instead of clicking or stalling on it', async () => {
+    const quoteShowMoreClick = vi.fn();
+    const quote =
+      `<div data-testid="quoteTweet">${modernText('Long quoted post')}` +
+      '<button data-testid="tweet-text-show-more-link">Show more</button></div>';
+    const article = modernPost(modernText('Short parent comment.') + quote);
+    article
+      .querySelector<HTMLButtonElement>('[data-testid="tweet-text-show-more-link"]')!
+      .addEventListener('click', quoteShowMoreClick);
+
+    const play = vi.fn();
+    registerPlayHandler(play);
+    mountSpeakerButton(article);
+    article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!.click();
+    await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(play.mock.calls[0]?.[0]).toBe('Short parent comment.');
+    expect(quoteShowMoreClick).not.toHaveBeenCalled();
+  });
 });

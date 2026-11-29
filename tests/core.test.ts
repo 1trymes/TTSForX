@@ -209,6 +209,21 @@ describe('text preparation and chunking', () => {
     expect(chunks.join(' ')).toBe(input);
   });
 
+  it('starts long multi-sentence posts on a shorter opening sentence boundary', () => {
+    const first = 'This opening sentence is short and punchy.';
+    const rest = Array.from(
+      { length: 6 },
+      (_, i) => `Follow-up sentence number ${i + 1} adds plenty of body text to exceed the limit.`,
+    ).join(' ');
+    const input = `${first} ${rest}`;
+    expect(input.length).toBeGreaterThan(MAX_TTS_CHUNK_CHARS);
+
+    const chunks = chunkTextForTts(input);
+    expect(chunks[0]!.length).toBeLessThanOrEqual(140);
+    expect(chunks[0]!.startsWith(first)).toBe(true);
+    expect(chunks.join(' ')).toBe(input);
+  });
+
   it('returns no chunks for whitespace-only input', () => {
     expect(chunkTextForTts(' \n\t ')).toEqual([]);
   });

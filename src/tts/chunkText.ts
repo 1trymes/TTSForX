@@ -7,12 +7,20 @@
  */
 export const MAX_TTS_CHUNK_CHARS = 300;
 export const MAX_CJK_TTS_CHUNK_CHARS = 120;
+/**
+ * When a post already requires multiple chunks (> MAX_TTS_CHUNK_CHARS), emit
+ * a shorter opening chunk on a clean sentence boundary so long posts and X
+ * Articles start speaking quickly without breaking prosody mid-sentence.
+ */
+const FIRST_CHUNK_TARGET_CHARS = 140;
+const FIRST_CJK_CHUNK_TARGET_CHARS = 60;
 
 export function chunkTextForTts(text: string, language = 'en'): string[] {
-  const maxChars =
-    language === 'ko' || language === 'ja'
-      ? MAX_CJK_TTS_CHUNK_CHARS
-      : MAX_TTS_CHUNK_CHARS;
+  const isCjk = language === 'ko' || language === 'ja';
+  const maxChars = isCjk ? MAX_CJK_TTS_CHUNK_CHARS : MAX_TTS_CHUNK_CHARS;
+  const firstLimit = isCjk
+    ? FIRST_CJK_CHUNK_TARGET_CHARS
+    : FIRST_CHUNK_TARGET_CHARS;
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
   if (cleaned.length <= maxChars) return [cleaned];
@@ -23,10 +31,13 @@ export function chunkTextForTts(text: string, language = 'en'): string[] {
   const chunks: string[] = [];
   let cur = '';
   for (const sentence of sentences) {
+    const limit = chunks.length === 0 ? firstLimit : maxChars;
     const next = cur ? `${cur} ${sentence}` : sentence;
-    if (next.length > maxChars) {
-      if (cur) chunks.push(cur);
+    if (cur && next.length > limit) {
+      chunks.push(cur);
       cur = sentence;
+    } else if (!cur && sentence.length > maxChars) {
+      chunks.push(sentence);
     } else {
       cur = next;
     }
