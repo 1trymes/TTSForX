@@ -1,3 +1,6 @@
+import { containsWebUrl, omitLinkRanges } from '../tts/prepareText';
+import { SELECTORS } from '../x/selectors';
+
 export interface DomWordFragment {
   node: Text;
   start: number;
@@ -16,6 +19,10 @@ export interface DomWord {
   fragments: readonly DomWordFragment[];
 }
 
+interface MappedDomWord extends DomWord {
+  renderedIndex: number;
+}
+
 export interface RenderedRect {
   left: number;
   top: number;
@@ -25,56 +32,52 @@ export interface RenderedRect {
   height: number;
 }
 
-/**
- * CSS visibility is the boundary between page content and hidden source copies.
- * We deliberately ignore extension-specific classes and aria-hidden: aria-hidden
- * affects accessibility, not whether the user can actually see the text.
- */
-function isRenderedElement(
+type TextVisibility = 'visible' | 'transparent' | 'hidden';
+
+function elementTextVisibility(
   root: HTMLElement,
   element: HTMLElement,
-  cache: WeakMap<HTMLElement, boolean>,
-): boolean {
+  cache: WeakMap<HTMLElement, TextVisibility>,
+): TextVisibility {
   const cached = cache.get(element);
-  if (cached != null) return cached;
+  if (cached) return cached;
 
   const style = getComputedStyle(element);
-  const ownVisibility =
+  const parent = element.parentElement;
+  const ancestorVisibility = element !== root && parent && root.contains(parent)
+    ? elementTextVisibility(root, parent, cache)
+    : 'visible';
+  let visibility: TextVisibility = 'hidden';
+  if (
+    ancestorVisibility !== 'hidden' &&
     style.display !== 'none' &&
     style.visibility !== 'hidden' &&
     style.visibility !== 'collapse' &&
-    style.contentVisibility !== 'hidden' &&
-    Number.parseFloat(style.opacity || '1') !== 0;
-  const parent = element.parentElement;
-  const rendered =
-    ownVisibility &&
-    (element === root ||
-      !parent ||
-      !root.contains(parent) ||
-      isRenderedElement(root, parent, cache));
-  cache.set(element, rendered);
-  return rendered;
-}
-
-function isRenderedTextNode(
-  root: HTMLElement,
-  node: Text,
-  cache: WeakMap<HTMLElement, boolean>,
-): boolean {
-  const parent = node.parentElement;
-  return !!parent && root.contains(node) && isRenderedElement(root, parent, cache);
+    style.contentVisibility !== 'hidden'
+  ) {
+    // innerText includes transparent text, which has no visible glyphs.
+    visibility = ancestorVisibility === 'transparent' || Number.parseFloat(style.opacity) === 0
+      ? 'transparent'
+      : 'visible';
+  }
+  cache.set(element, visibility);
+  return visibility;
 }
 
 function collectDomFragments(root: HTMLElement): DomWordFragment[] {
   const fragments: DomWordFragment[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const visibilityCache = new WeakMap<HTMLElement, boolean>();
+  const visibilityCache = new WeakMap<HTMLElement, TextVisibility>();
   let previous: DomWordFragment | null = null;
   let canJoinPrevious = false;
   let current = walker.nextNode();
   while (current) {
     const node = current as Text;
-    if (isRenderedTextNode(root, node, visibilityCache)) {
+    const parent = node.parentElement;
+    const visibility = parent
+      ? elementTextVisibility(root, parent, visibilityCache)
+      : 'hidden';
+    if (visibility !== 'hidden') {
       const pattern = /\S+/gu;
       let match: RegExpExecArray | null;
       let consumed = 0;
@@ -89,7 +92,7 @@ function collectDomFragments(root: HTMLElement): DomWordFragment[] {
             previous != null &&
             canJoinPrevious &&
             !separated,
-          rendered: true,
+          rendered: visibility === 'visible',
         };
         fragments.push(fragment);
         previous = fragment;
@@ -120,12 +123,19 @@ function canonicalRenderedText(value: string): string {
 export function mapRenderedWordsToDom(
   renderedWords: readonly string[],
   candidates: readonly DomWordFragment[],
-): DomWord[] {
-  const fragments = candidates.filter((fragment) => fragment.rendered);
-  const words: DomWord[] = [];
+): MappedDomWord[] {
+  const visible = candidates.filter((fragment) => fragment.rendered);
+  return matchRenderedWords(renderedWords, visible);
+}
+
+function matchRenderedWords(
+  renderedWords: readonly string[],
+  fragments: readonly DomWordFragment[],
+): MappedDomWord[] {
+  const words: MappedDomWord[] = [];
   let cursor = 0;
 
-  for (const renderedWord of renderedWords) {
+  for (const [renderedIndex, renderedWord] of renderedWords.entries()) {
     const target = canonicalRenderedText(renderedWord);
     if (!target) continue;
 
@@ -148,6 +158,7 @@ export function mapRenderedWordsToDom(
 
     if (matchStart < 0 || matchEnd < matchStart) continue;
     words.push({
+      renderedIndex,
       text: renderedWord,
       fragments: fragments.slice(matchStart, matchEnd + 1),
     });
@@ -156,10 +167,72 @@ export function mapRenderedWordsToDom(
   return words;
 }
 
+function speechLinks(root: HTMLElement): Set<Element> {
+  const links = root.querySelectorAll<HTMLAnchorElement>(
+    `a[href]:not(${SELECTORS.showMore})`,
+  );
+  return new Set([...links].filter((link) => {
+    const label = (link.textContent ?? '').trim();
+    // X makes mentions, hashtags, and cashtags clickable too.
+    return !/^[@#$][\p{L}\p{N}_]+$/u.test(label);
+  }));
+}
+
+function speechLinkForFragment(
+  fragment: DomWordFragment,
+  links: ReadonlySet<Element>,
+): Element | null {
+  const anchor = fragment.node.parentElement?.closest('a[href]');
+  return anchor && links.has(anchor) ? anchor : null;
+}
+
+/** Find each anchor's rendered range, including line breaks within it. */
+function linkedTextRanges(
+  text: string,
+  fragments: readonly DomWordFragment[],
+  links: ReadonlySet<Element>,
+) {
+  const tokens = [...text.matchAll(/\S+/gu)];
+  const words = matchRenderedWords(tokens.map((token) => token[0]), fragments);
+  const ranges = new Map<Element, { start: number; end: number }>();
+  for (const word of words) {
+    let start = tokens[word.renderedIndex]!.index;
+    for (const fragment of word.fragments) {
+      const end = start + fragment.text.length;
+      const link = speechLinkForFragment(fragment, links);
+      if (link) {
+        const range = ranges.get(link);
+        if (range) range.end = end;
+        else ranges.set(link, { start, end });
+      }
+      start = end;
+    }
+  }
+
+  return ranges.values();
+}
+
+export function omitLinkedText(root: HTMLElement, text: string): string {
+  if (!text) return text;
+  const links = speechLinks(root);
+  return links.size
+    ? omitLinkRanges(text, linkedTextRanges(text, collectDomFragments(root), links))
+    : text;
+}
+
 export function buildDomWords(root: HTMLElement): DomWord[] {
-  const renderedText = root.innerText ?? root.textContent ?? '';
-  const renderedWords = renderedText.match(/\S+/gu) ?? [];
-  return mapRenderedWordsToDom(renderedWords, collectDomFragments(root));
+  const rendered = root.innerText ?? root.textContent ?? '';
+  const fragments = collectDomFragments(root);
+  const links = speechLinks(root);
+  const text = links.size
+    ? omitLinkRanges(rendered, linkedTextRanges(rendered, fragments, links), {
+      keepDelimiters: true,
+    })
+    : rendered;
+  const candidates = links.size
+    ? fragments.filter((fragment) => !speechLinkForFragment(fragment, links))
+    : fragments;
+  return mapRenderedWordsToDom(text.match(/\S+/gu) ?? [], candidates);
 }
 
 /** Preserve visual reading order across an X Article title and body. */
@@ -175,12 +248,6 @@ function normalizeWord(word: string): string {
   return word.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-function looksLikeUrl(word: string): boolean {
-  return /^(https?:\/\/|www\.|t\.co\/|bit\.ly\/|pic\.(?:twitter|x)\.com\/)/iu.test(
-    word,
-  );
-}
-
 /**
  * Map the prepared TTS word sequence to the visible DOM word sequence.
  * Karaoke and direct word picking share this exact mapping.
@@ -190,27 +257,55 @@ export function alignPreparedWordsToDom(
   dom: readonly DomWord[],
 ): number[] {
   const map = new Array<number>(prepared.length).fill(-1);
+  const visibleWords = dom.map(({ text }) =>
+    containsWebUrl(text) ? '' : normalizeWord(text),
+  );
   let domIndex = 0;
+  let lastDomIndex = -1;
+  let lastDomRemainder = '';
   for (let preparedIndex = 0; preparedIndex < prepared.length; preparedIndex++) {
     const preparedRaw = prepared[preparedIndex]!;
     const preparedToken = normalizeWord(preparedRaw);
-    const wantsLink = preparedToken === 'link';
+
+    // When a single DOM word (for example #OpenSourceAI) expands into multiple
+    // spoken words, keep each spoken piece pinned to that same DOM word instead
+    // of skipping ahead or dropping the highlight.
+    if (
+      lastDomIndex >= 0 &&
+      preparedToken.length > 0 &&
+      lastDomRemainder.length >= preparedToken.length &&
+      lastDomRemainder.startsWith(preparedToken)
+    ) {
+      map[preparedIndex] = lastDomIndex;
+      lastDomRemainder = lastDomRemainder.slice(preparedToken.length);
+      continue;
+    }
+
     // Only advance the shared cursor on a match. A missing word must not
     // consume the remaining DOM and disable all following captions/picks.
     for (let candidate = domIndex; candidate < dom.length; candidate++) {
       const visible = dom[candidate]!.text;
-      const domToken = normalizeWord(visible);
+      const domToken = visibleWords[candidate]!;
       const matches =
-        (wantsLink && looksLikeUrl(visible)) ||
         (preparedToken.length > 0 &&
           domToken.length > 0 &&
           (preparedToken === domToken ||
+            (preparedToken.length >= 2 &&
+              domToken.startsWith(preparedToken) &&
+              domToken.length > preparedToken.length) ||
             (preparedToken.length >= 3 && domToken.includes(preparedToken)) ||
             (domToken.length >= 3 && preparedToken.includes(domToken)))) ||
         (!preparedToken && !domToken && preparedRaw === visible);
       if (matches) {
         map[preparedIndex] = candidate;
         domIndex = candidate + 1;
+        lastDomIndex = candidate;
+        lastDomRemainder =
+          preparedToken.length > 0 &&
+          domToken.length > preparedToken.length &&
+          domToken.startsWith(preparedToken)
+            ? domToken.slice(preparedToken.length)
+            : '';
         break;
       }
     }

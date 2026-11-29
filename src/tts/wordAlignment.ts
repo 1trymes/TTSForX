@@ -196,9 +196,32 @@ function sinc(value: number): number {
   return Math.sin(angle) / angle;
 }
 
+const LANCZOS_LOBES = 4;
+const LANCZOS_TABLE_STEPS = 256;
+const LANCZOS_TABLE = (() => {
+  const size = LANCZOS_LOBES * LANCZOS_TABLE_STEPS + 2;
+  const table = new Float32Array(size);
+  table[0] = 1;
+  for (let i = 1; i < size; i++) {
+    const x = i / LANCZOS_TABLE_STEPS;
+    table[i] = x >= LANCZOS_LOBES ? 0 : sinc(x) * sinc(x / LANCZOS_LOBES);
+  }
+  return table;
+})();
+
+function lanczosWeight(absScaled: number): number {
+  const pos = absScaled * LANCZOS_TABLE_STEPS;
+  const idx = pos | 0;
+  if (idx >= LANCZOS_LOBES * LANCZOS_TABLE_STEPS) return 0;
+  const frac = pos - idx;
+  const a = LANCZOS_TABLE[idx]!;
+  return a + (LANCZOS_TABLE[idx + 1]! - a) * frac;
+}
+
 /**
- * Band-limited Lanczos resampling. Keeping the complete waveform (including
- * leading silence) preserves the timestamp origin used by media.currentTime.
+ * Band-limited Lanczos resampling with a precomputed kernel table. Keeping the
+ * complete waveform (including leading silence) preserves the timestamp origin
+ * used by media.currentTime while avoiding per-tap trig calls.
  */
 export function resampleForAlignment(
   samples: Float32Array,
@@ -223,19 +246,18 @@ export function resampleForAlignment(
   const output = new Float32Array(outputLength);
   const sourcePerOutput = sourceRate / targetRate;
   const cutoff = Math.min(1, targetRate / sourceRate);
-  const lobes = 8;
-  const radius = lobes / cutoff;
+  const radius = LANCZOS_LOBES / cutoff;
+  const lastSample = samples.length - 1;
 
   for (let index = 0; index < outputLength; index++) {
     const center = index * sourcePerOutput;
     const first = Math.max(0, Math.ceil(center - radius));
-    const last = Math.min(samples.length - 1, Math.floor(center + radius));
+    const last = Math.min(lastSample, Math.floor(center + radius));
     let weighted = 0;
     let weightSum = 0;
     for (let sourceIndex = first; sourceIndex <= last; sourceIndex++) {
-      const distance = sourceIndex - center;
-      const scaled = distance * cutoff;
-      const weight = cutoff * sinc(scaled) * sinc(scaled / lobes);
+      const absScaled = Math.abs(sourceIndex - center) * cutoff;
+      const weight = lanczosWeight(absScaled);
       weighted += samples[sourceIndex]! * weight;
       weightSum += weight;
     }
@@ -467,38 +489,18 @@ export function trimWordCuesToSpeech(
   });
 }
 
-export async function alignWordsToAudio(
+const MAX_WHISPER_WINDOW_SECONDS = 29.5;
+const ALIGN_WINDOW_SECONDS = 29.0;
+const ALIGN_WINDOW_COMMIT_SECONDS = 26.5;
+
+async function alignWindowToAudio(
+  sourceAligner: SourceAligner,
   text: string,
-  samples: Float32Array,
-  sampleRate: number,
+  audio: Float32Array,
   language: string,
-  onProgress?: (stage: string) => void,
-  cancelled?: () => boolean,
+  checkpoint: () => Promise<void>,
 ): Promise<WordCue[]> {
-  const checkpoint = async () => {
-    // Let the worker receive cancellation before another expensive CPU/GPU
-    // stage. A graph already submitted to WebGPU is not interruptible.
-    if (cancelled) await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    if (cancelled?.()) throw new Error('cancelled');
-  };
-  await checkpoint();
-  const words = tokenizeWords(text);
-  if (!words.length) return [];
-  if (!samples.length) throw new Error('Word alignment received empty audio');
-
-  const audio = resampleForAlignment(samples, sampleRate);
-  await checkpoint();
-  if (!audio.length) throw new Error('Word alignment could not resample audio');
-
-  const audioDuration = samples.length / sampleRate;
-  if (audioDuration >= 29.5) {
-    throw new Error(
-      `Word alignment audio exceeds Whisper's 30-second window (${audioDuration.toFixed(1)}s)`,
-    );
-  }
-
-  const sourceAligner = await loadWordAligner(onProgress);
-  await checkpoint();
+  const audioDuration = audio.length / ALIGNER_SAMPLE_RATE;
   const tokenized = sourceAligner.tokenizer(text, {
     add_special_tokens: false,
   });
@@ -601,11 +603,7 @@ export async function alignWordsToAudio(
       tokenTimestamps,
       whisperWordLanguage(language),
     );
-    return trimWordCuesToSpeech(
-      mapRecognizedWordCues(text, chunks, audioDuration),
-      audio,
-      ALIGNER_SAMPLE_RATE,
-    );
+    return mapRecognizedWordCues(text, chunks, audioDuration);
   } finally {
     processed.input_features.dispose?.();
     boundaryTensor?.dispose?.();
@@ -614,4 +612,121 @@ export async function alignWordsToAudio(
     }
     disposeAlignmentOutput(output);
   }
+}
+
+export async function alignWordsToAudio(
+  text: string,
+  samples: Float32Array,
+  sampleRate: number,
+  language: string,
+  onProgress?: (stage: string) => void,
+  cancelled?: () => boolean,
+): Promise<WordCue[]> {
+  const checkpoint = async () => {
+    // Let the worker receive cancellation before another expensive CPU/GPU
+    // stage. A graph already submitted to WebGPU is not interruptible.
+    if (cancelled) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (cancelled?.()) throw new Error('cancelled');
+  };
+  await checkpoint();
+  const words = tokenizeWords(text);
+  if (!words.length) return [];
+  if (!samples.length) throw new Error('Word alignment received empty audio');
+
+  const audio = resampleForAlignment(samples, sampleRate);
+  await checkpoint();
+  if (!audio.length) throw new Error('Word alignment could not resample audio');
+
+  const audioDuration = audio.length / ALIGNER_SAMPLE_RATE;
+  const sourceAligner = await loadWordAligner(onProgress);
+  await checkpoint();
+
+  if (audioDuration < MAX_WHISPER_WINDOW_SECONDS) {
+    const cues = await alignWindowToAudio(
+      sourceAligner,
+      text,
+      audio,
+      language,
+      checkpoint,
+    );
+    return trimWordCuesToSpeech(cues, audio, ALIGNER_SAMPLE_RATE);
+  }
+
+  // Long chunks (>= 29.5s) exceed Whisper's single 30-second spectrogram window.
+  // Align sequentially in overlapping 29s windows, committing only words whose
+  // boundaries finish cleanly before the window edge.
+  const allCues: WordCue[] = [];
+  let wordOffset = 0;
+  let audioOffsetSec = 0;
+
+  while (wordOffset < words.length) {
+    const startSample = Math.min(
+      audio.length - 1,
+      Math.max(0, Math.floor(audioOffsetSec * ALIGNER_SAMPLE_RATE)),
+    );
+    const remaining = audio.subarray(startSample);
+    const remainingDuration = remaining.length / ALIGNER_SAMPLE_RATE;
+    const remainingText = words.slice(wordOffset).join(' ');
+
+    if (remainingDuration < MAX_WHISPER_WINDOW_SECONDS) {
+      const tailCues = await alignWindowToAudio(
+        sourceAligner,
+        remainingText,
+        remaining,
+        language,
+        checkpoint,
+      );
+      for (const cue of tailCues) {
+        allCues.push({
+          start: Math.min(audioDuration, audioOffsetSec + cue.start),
+          end: Math.min(audioDuration, audioOffsetSec + cue.end),
+        });
+      }
+      break;
+    }
+
+    const windowSamples = remaining.subarray(
+      0,
+      Math.floor(ALIGN_WINDOW_SECONDS * ALIGNER_SAMPLE_RATE),
+    );
+    const windowCues = await alignWindowToAudio(
+      sourceAligner,
+      remainingText,
+      windowSamples,
+      language,
+      checkpoint,
+    );
+
+    let lastCommit = -1;
+    for (let i = 0; i < windowCues.length - 1; i++) {
+      if (windowCues[i]!.end <= ALIGN_WINDOW_COMMIT_SECONDS) lastCommit = i;
+      else break;
+    }
+    if (lastCommit < 0) {
+      for (let i = 0; i < windowCues.length - 1; i++) {
+        if (windowCues[i]!.end <= ALIGN_WINDOW_SECONDS - 0.5) lastCommit = i;
+        else break;
+      }
+    }
+    if (lastCommit < 0) {
+      throw new Error(
+        `Word alignment audio exceeds Whisper's 30-second window (${audioDuration.toFixed(1)}s)`,
+      );
+    }
+
+    for (let i = 0; i <= lastCommit; i++) {
+      const cue = windowCues[i]!;
+      allCues.push({
+        start: Math.min(audioDuration, audioOffsetSec + cue.start),
+        end: Math.min(audioDuration, audioOffsetSec + cue.end),
+      });
+    }
+    wordOffset += lastCommit + 1;
+    audioOffsetSec = Math.max(
+      audioOffsetSec + 0.5,
+      audioOffsetSec + windowCues[lastCommit]!.end - 0.04,
+    );
+  }
+
+  return trimWordCuesToSpeech(allCues, audio, ALIGNER_SAMPLE_RATE);
 }

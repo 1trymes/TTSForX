@@ -10,6 +10,7 @@ import { debugHandledFailure } from '../diagnostics';
 import { hasSpeakableText } from '../tts/prepareText';
 import { MARKED_ATTR, SELECTORS } from '../x/selectors';
 import { readingTextRoots } from '../x/textRoot';
+import { omitLinkedText } from './domWordMap';
 import { closePopover, openSettingsPopover } from './settingsPopover';
 import { paintTtsxRoot, syncActionIconAppearance } from './theme';
 
@@ -184,8 +185,6 @@ function findGrokCaretRow(
   return best;
 }
 
-const SHOW_MORE = '[data-testid="tweet-text-show-more-link"]';
-
 /** Read the rendered surface so speech and Start from see identical words. */
 export function readPrimaryTweetText(
   node: Pick<HTMLElement, 'innerText' | 'textContent'>,
@@ -199,7 +198,7 @@ function primaryTweetTextNodes(article: HTMLElement): HTMLElement[] {
 }
 
 function showMoreControl(article: HTMLElement): HTMLElement | null {
-  return article.querySelector<HTMLElement>(SHOW_MORE);
+  return article.querySelector<HTMLElement>(SELECTORS.showMore);
 }
 
 /**
@@ -253,7 +252,7 @@ function stripShowMoreLabel(article: HTMLElement, text: string): string {
 export function extractTweetText(article: HTMLElement): string {
   const roots = primaryTweetTextNodes(article);
   const sections = roots
-    .map((root) => readPrimaryTweetText(root))
+    .map((root) => omitLinkedText(root, readPrimaryTweetText(root)))
     .filter((section) => section.length > 0);
 
   let text = sections.join('\n');

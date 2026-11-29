@@ -34,6 +34,9 @@ const READY_TIMEOUT_MS = 600_000;
 // forever. Reset the worker after 45 seconds without a routed result so the UI
 // reaches a terminal error and the next click starts from a clean runtime.
 const GENERATION_INACTIVITY_TIMEOUT_MS = 45_000;
+// Release resident WebGPU/ONNX sessions after sustained inactivity while
+// keeping downloaded weights in Cache Storage so the next tap restarts fast.
+const DEFAULT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 
 export class TtsWorkerHost {
   private worker: Worker | null = null;
@@ -45,17 +48,22 @@ export class TtsWorkerHost {
   private disposed = false;
   private nextWorkerId = 0;
   private activeTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly sendMessage: SendMessage,
     private readonly createWorker: CreateWorker = () => new TtsWorker(),
+    private readonly idleUnloadMs = DEFAULT_IDLE_UNLOAD_MS,
   ) {}
 
   /** Start loading opportunistically without making callers await the model. */
   preload(): void {
-    void this.ensureWorkerReady().catch((error) => {
-      debugHandledFailure('worker preload failed', error);
-    });
+    this.clearIdleTimer();
+    void this.ensureWorkerReady()
+      .then(() => this.armIdleTimer())
+      .catch((error) => {
+        debugHandledFailure('worker preload failed', error);
+      });
   }
 
   handleMessage(message: unknown): void {
@@ -144,6 +152,7 @@ export class TtsWorkerHost {
       this.rejectRequest(this.pending, 'cancelled');
     }
     this.pending = request;
+    this.clearIdleTimer();
     void this.pump();
   }
 
@@ -171,6 +180,7 @@ export class TtsWorkerHost {
     } finally {
       this.pumping = false;
       if (!this.disposed && this.pending) void this.pump();
+      else this.armIdleTimer();
     }
   }
 
@@ -386,9 +396,40 @@ export class TtsWorkerHost {
     if (this.active !== job) return;
     this.clearActiveTimer();
     this.active = null;
+    this.armIdleTimer();
+  }
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (
+      this.disposed ||
+      !this.worker ||
+      this.active ||
+      this.pending ||
+      this.starting ||
+      !Number.isFinite(this.idleUnloadMs) ||
+      this.idleUnloadMs <= 0
+    ) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.disposed || this.active || this.pending || this.starting || !this.worker) {
+        return;
+      }
+      this.invalidateWorker();
+      this.safeSend({ type: 'model-unloaded' });
+    }, this.idleUnloadMs);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer == null) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
   }
 
   private armActiveTimer(job: ActiveJob): void {
+    this.clearIdleTimer();
     this.clearActiveTimer();
     this.activeTimer = setTimeout(() => {
       if (this.active !== job) return;
@@ -410,6 +451,7 @@ export class TtsWorkerHost {
   }
 
   private invalidateWorker(): void {
+    this.clearIdleTimer();
     this.clearActiveTimer();
     const worker = this.worker;
     this.worker = null;

@@ -85,3 +85,31 @@ export function primaryReadingTextRoot(
 ): HTMLElement | null {
   return readingTextRoots(article)[0] ?? null;
 }
+
+/**
+ * Resolve the BCP-47 `lang` declared on the owning post's reading surface,
+ * never crossing into a nested quote card.
+ */
+export function readingLanguage(article: HTMLElement): string | null {
+  if (typeof article.querySelectorAll !== 'function') {
+    return (
+      article
+        .querySelector?.<HTMLElement>('[data-testid="tweetText"][lang]')
+        ?.getAttribute('lang') ?? null
+    );
+  }
+  const roots = readingTextRoots(article);
+  for (const root of roots) {
+    let cur: HTMLElement | null = root;
+    while (cur && cur !== article) {
+      const lang = cur.getAttribute('lang')?.trim();
+      if (lang) return lang;
+      cur = cur.parentElement;
+    }
+    const inner = root.querySelector<HTMLElement>('[lang]');
+    const innerLang = inner?.getAttribute('lang')?.trim();
+    if (innerLang) return innerLang;
+  }
+  const articleLang = article.getAttribute?.('lang')?.trim();
+  return articleLang || null;
+}

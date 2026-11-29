@@ -13,7 +13,11 @@ import {
   MAX_CJK_TTS_CHUNK_CHARS,
   MAX_TTS_CHUNK_CHARS,
 } from '../src/tts/chunkText';
-import { normalizeTtsLanguage } from '../src/tts/languages';
+import {
+  detectScriptLanguage,
+  normalizeTtsLanguage,
+  resolveTtsLanguage,
+} from '../src/tts/languages';
 import {
   locateWords,
   tokenizeWords,
@@ -39,6 +43,7 @@ import {
 } from '../src/tts/prepareText';
 import {
   decodePcm16Base64,
+  decodePcm16Int16Base64,
   encodePcm16Base64,
 } from '../src/tts/pcmTransport';
 import {
@@ -57,7 +62,11 @@ import {
   readPrimaryTweetText,
 } from '../src/ui/speakerButton';
 import { computePopoverPlacement } from '../src/ui/settingsPopover';
-import { karaokePlacementMotion } from '../src/ui/karaokeHighlight';
+import {
+  computeKaraokeAutoScrollDelta,
+  karaokePlacementMotion,
+} from '../src/ui/karaokeHighlight';
+import { extractPostMediaMetadata } from '../src/ui/mediaSession';
 import { rangeFillPercent } from '../src/ui/rangeFill';
 import { selectedVoiceScrollTop } from '../src/ui/voiceMenu';
 import {
@@ -78,6 +87,7 @@ import {
 import {
   ARTICLE_TITLE_ROOT,
   LONG_FORM_TEXT_ROOT,
+  readingLanguage,
   readingTextRoots,
 } from '../src/x/textRoot';
 import { SELECTORS } from '../src/x/selectors';
@@ -167,11 +177,19 @@ describe('text preparation and chunking', () => {
       'Hey @alice — see https://example.com/post #Voice 🚀',
     );
 
-    expect(prepared).toContain('Hey alice');
-    expect(prepared).toContain('link Voice');
+    expect(prepared).toBe('Hey alice — see Voice');
     expect(prepared).not.toMatch(/https?:|@alice|#Voice|🚀/);
     expect(hasSpeakableText('https://example.com 🚀')).toBe(false);
     expect(hasSpeakableText('Hello 🚀')).toBe(true);
+  });
+
+  it('skips standalone URLs while keeping surrounding punctuation and prose', () => {
+    expect(prepareTextForSpeech(
+      'A link (https://example.com/post), then www.example.com/page and x.com/user/status/42. Continue.',
+    )).toBe('A link, then and. Continue.');
+    expect(prepareTextForSpeech('Call check() to continue.')).toBe('Call check() to continue.');
+    expect(hasSpeakableText('(https://example.com) 🚀')).toBe(false);
+    expect(hasSpeakableText('link')).toBe(true);
   });
 
   it('keeps a normal X post as one continuous utterance', () => {
@@ -204,10 +222,30 @@ describe('text preparation and chunking', () => {
     expect(chunks.join('')).toBe(text);
   });
 
-  it('normalizes X language metadata to supported model conditioning', () => {
+  it('splits CamelCase hashtags and strips greentext markers cleanly', () => {
+    expect(
+      prepareTextForSpeech('>first line\n>second line\n---\n#OpenSourceAI #NASA'),
+    ).toBe('first line second line. Open Source AI NASA');
+  });
+
+  it('keeps split CamelCase hashtags pinned to their original DOM word', () => {
+    const visible = ['Check', '#OpenSourceAI', 'today'].map(domWord);
+    const prepared = tokenizeWords(prepareTextForSpeech('Check #OpenSourceAI today'));
+    expect(prepared).toEqual(['Check', 'Open', 'Source', 'AI', 'today']);
+    expect(alignPreparedWordsToDom(prepared, visible)).toEqual([0, 1, 1, 1, 2]);
+  });
+
+  it('normalizes X language metadata and detects non-Latin scripts when lang is missing', () => {
     expect(normalizeTtsLanguage('de-DE')).toBe('de');
     expect(normalizeTtsLanguage('JA')).toBe('ja');
     expect(normalizeTtsLanguage('unsupported')).toBe('en');
+    expect(detectScriptLanguage('こんにちは世界')).toBe('ja');
+    expect(detectScriptLanguage('안녕하세요')).toBe('ko');
+    expect(detectScriptLanguage('Привіт світ')).toBe('uk');
+    expect(detectScriptLanguage('Привет мир')).toBe('ru');
+    expect(resolveTtsLanguage('und', 'こんにちは世界')).toBe('ja');
+    expect(resolveTtsLanguage(null, 'مرحبا بكم')).toBe('ar');
+    expect(resolveTtsLanguage('fr-FR', 'こんにちは')).toBe('fr');
   });
 });
 
@@ -224,7 +262,7 @@ describe('audio cache', () => {
     );
   });
 
-  it('merges partial chunks densely and preserves completed entries', () => {
+  it('stores Int16 PCM densely at half the memory footprint and upgrades alignment', () => {
     const key = cacheKey('hello world', 'M1');
     cacheSetChunks(
       key,
@@ -234,6 +272,7 @@ describe('audio cache', () => {
       2,
       ['hello'],
       [[{ start: 0.1, end: 0.2 }]],
+      true,
     );
     cacheMergeChunks(
       key,
@@ -244,32 +283,40 @@ describe('audio cache', () => {
       2,
       ['world'],
       [[{ start: 0.3, end: 0.4 }]],
+      true,
     );
 
     const hit = cacheGet(key);
     expect(hit?.complete).toBe(true);
+    expect(hit?.aligned).toBe(true);
     expect(hit?.total).toBe(2);
     expect(hit?.texts).toEqual(['hello', 'world']);
     expect(hit?.wordCues).toEqual([
       [{ start: 0.1, end: 0.2 }],
       [{ start: 0.3, end: 0.4 }],
     ]);
-    expect(hit?.chunks.map((chunk) => [...chunk])).toEqual([
-      [expect.closeTo(0.1), expect.closeTo(0.2)],
-      [expect.closeTo(0.3)],
-    ]);
-    expect(cacheStats()).toEqual({ size: 1, bytes: 12 });
+    expect(hit?.chunks[0]).toBeInstanceOf(Int16Array);
+    expect(hit?.chunks.map((chunk) => chunk.length)).toEqual([2, 1]);
+    // 3 Int16 samples = 6 bytes (half of Float32's 12 bytes)
+    expect(cacheStats()).toEqual({ size: 1, bytes: 6 });
+
+    // Unaligned entry upgrades cleanly when aligned chunks arrive from chunk 0.
+    const unalignedKey = cacheKey('upgrade me', 'M1');
+    cacheSetChunks(unalignedKey, [new Int16Array([100, 200])], 44_100, true, 1, ['upgrade me'], [[]], false);
+    expect(cacheGet(unalignedKey)?.aligned).toBe(false);
+    cacheMergeChunks(unalignedKey, 0, [new Int16Array([100, 200])], 44_100, true, 1, ['upgrade me'], [[{ start: 0, end: 0.5 }, { start: 0.5, end: 1 }]], true);
+    expect(cacheGet(unalignedKey)?.aligned).toBe(true);
   });
 
   it('does not expose mutable PCM references', () => {
     const key = cacheKey('copy me', 'M1');
-    const source = new Float32Array([0.25]);
+    const source = new Int16Array([8192]);
     cacheSetChunks(key, [source], 44_100, true);
-    source[0] = 0.9;
+    source[0] = 20000;
 
     const first = cacheGet(key)!;
-    first.chunks[0]![0] = 0.8;
-    expect(cacheGet(key)!.chunks[0]![0]).toBeCloseTo(0.25);
+    first.chunks[0]![0] = 15000;
+    expect(cacheGet(key)!.chunks[0]![0]).toBe(8192);
   });
 });
 
@@ -401,6 +448,15 @@ describe('playback controls and acoustic karaoke timing', () => {
     ).toEqual([0, -1, 1, 2, 3]);
   });
 
+  it('keeps a spoken word from matching a URL containing the same word', () => {
+    expect(
+      alignPreparedWordsToDom(
+        ['Start', 'link', 'here'],
+        ['Start', 'www.link.example/path', 'link', 'here'].map(domWord),
+      ),
+    ).toEqual([0, 2, 3]);
+  });
+
   it('accepts the first glyph edge only for the word actually under it', () => {
     const boxes = [
       { value: 'word', left: 100, right: 130, top: 50, bottom: 70 },
@@ -503,8 +559,10 @@ describe('PCM extension transport', () => {
     const source = new Float32Array([-1, -0.25, 0, 0.25, 1]);
     const encoded = encodePcm16Base64(source);
     const decoded = decodePcm16Base64(encoded);
+    const directInt16 = decodePcm16Int16Base64(encoded);
 
     expect(encoded).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect([...directInt16]).toEqual([-32768, -8192, 0, 8192, 32767]);
     expect([...decoded]).toEqual([
       expect.closeTo(-1, 4),
       expect.closeTo(-0.25, 4),
@@ -812,6 +870,54 @@ describe('karaoke pill movement', () => {
     expect(karaokePlacementMotion(0, 1)).toBe('morph');
     expect(karaokePlacementMotion(7, 7)).toBe('none');
     expect(karaokePlacementMotion(7, -1)).toBe('none');
+  });
+
+  it('auto-scrolls gently only when reading along into the lower viewport edge', () => {
+    // Word comfortably inside viewport → no scroll.
+    expect(computeKaraokeAutoScrollDelta(200, 224, 800, true)).toBe(0);
+    // Word crosses past 85% of viewport while previous word was visible → scroll.
+    expect(computeKaraokeAutoScrollDelta(700, 724, 800, true)).toBe(420);
+    // User scrolled away (previous word not in view) → never yank scroll.
+    expect(computeKaraokeAutoScrollDelta(700, 724, 800, false)).toBe(0);
+    // Word far off-screen → never yank scroll.
+    expect(computeKaraokeAutoScrollDelta(1400, 1424, 800, true)).toBe(0);
+  });
+});
+
+describe('media session metadata extraction', () => {
+  it('extracts author, handle, avatar, and a compact post snippet', () => {
+    const article = {
+      querySelector: (selector: string) => {
+        if (selector === '[data-testid="User-Name"]') {
+          return { innerText: 'Alice\n@alice\n·\n2h' };
+        }
+        if (selector.includes('Tweet-User-Avatar')) {
+          return { getAttribute: () => 'https://pbs.twimg.com/profile_images/1/a.jpg' };
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    expect(extractPostMediaMetadata(article, 'Hello world from X!')).toEqual({
+      title: 'Hello world from X!',
+      artist: 'Alice (@alice)',
+      artworkSrc: 'https://pbs.twimg.com/profile_images/1/a.jpg',
+    });
+  });
+
+  it('reads owning post language from primary reading root', () => {
+    const article = {} as HTMLElement;
+    const tweet = {
+      parentElement: article,
+      getAttribute: (name: string) => (name === 'lang' ? 'de' : null),
+      querySelector: () => null,
+      closest: (selector: string) => (selector === 'article' ? article : null),
+    } as unknown as HTMLElement;
+    article.querySelector = (() => null) as typeof article.querySelector;
+    article.querySelectorAll = ((selector: string) =>
+      selector === SELECTORS.tweetText ? [tweet] : []) as unknown as typeof article.querySelectorAll;
+
+    expect(readingLanguage(article)).toBe('de');
   });
 });
 

@@ -4,14 +4,16 @@
  * play fills the rest. Speed is playback-only — not part of the key.
  */
 
+import { float32ToInt16Pcm } from './pcmTransport';
 import {
   DEFAULT_GENERATION_STEPS,
   normalizeGenerationSteps,
 } from './quality';
 import type { WordCue } from './karaokeCues';
+import type { PcmSamples } from './wav';
 
 export interface CachedAudio {
-  chunks: Float32Array[];
+  chunks: Int16Array[];
   sampleRate: number;
   /** True when every Supertonic 3 chunk for this text is present. */
   complete: boolean;
@@ -21,22 +23,31 @@ export interface CachedAudio {
   texts: string[];
   /** Per-chunk word boundaries measured from the generated PCM. */
   wordCues: WordCue[][];
+  /** True when wordCues were acoustically aligned for every cached chunk. */
+  aligned: boolean;
 }
 
 interface Entry {
   key: string;
-  chunks: Float32Array[];
+  chunks: Int16Array[];
   texts: string[];
   wordCues: WordCue[][];
   sampleRate: number;
   complete: boolean;
+  aligned: boolean;
   total: number;
   bytes: number;
   lastAccess: number;
 }
 
-const MAX_ENTRIES = 10;
+const MAX_ENTRIES = 20;
 const MAX_BYTES = 48 * 1024 * 1024;
+
+function toOwnedInt16(samples: PcmSamples): Int16Array {
+  return samples instanceof Int16Array
+    ? new Int16Array(samples)
+    : float32ToInt16Pcm(samples);
+}
 
 const entries = new Map<string, Entry>();
 let totalBytes = 0;
@@ -77,26 +88,28 @@ export function cacheGet(key: string): CachedAudio | null {
   entries.delete(key);
   entries.set(key, e);
   return {
-    chunks: e.chunks.map((c) => new Float32Array(c)),
+    chunks: e.chunks.map((c) => new Int16Array(c)),
     sampleRate: e.sampleRate,
     complete: e.complete,
     total: e.total,
     texts: e.texts.slice(),
     wordCues: e.wordCues.map((cues) => cues.map((cue) => ({ ...cue }))),
+    aligned: e.aligned,
   };
 }
 
 export function cacheSetChunks(
   key: string,
-  chunks: Float32Array[],
+  chunks: PcmSamples[],
   sampleRate: number,
   complete: boolean,
   total = chunks.length,
   texts: string[] = [],
   wordCues: WordCue[][] = [],
+  aligned = true,
 ): void {
   if (!chunks.length) return;
-  const copies = chunks.map((c) => new Float32Array(c));
+  const copies = chunks.map((c) => toOwnedInt16(c));
   const bytes = copies.reduce((n, c) => n + c.byteLength, 0);
   if (bytes > MAX_BYTES) return;
 
@@ -127,6 +140,7 @@ export function cacheSetChunks(
     wordCues: cueCopy,
     sampleRate,
     complete,
+    aligned,
     total: Math.max(total, copies.length),
     bytes,
     lastAccess: Date.now(),
@@ -138,29 +152,38 @@ export function cacheSetChunks(
 export function cacheMergeChunks(
   key: string,
   startIndex: number,
-  newChunks: Float32Array[],
+  newChunks: PcmSamples[],
   sampleRate: number,
   complete: boolean,
   total: number,
   newTexts: string[] = [],
   newWordCues: WordCue[][] = [],
+  aligned = true,
 ): void {
   const existing = entries.get(key);
-  const merged: Float32Array[] = existing ? [...existing.chunks] : [];
-  const mergedTexts: string[] = existing ? [...existing.texts] : [];
-  const mergedWordCues: WordCue[][] = existing
+  // If we are upgrading an unaligned partial/full cache entry with aligned
+  // chunks starting at 0, replace cleanly so mixed aligned/unaligned entries
+  // can never exist.
+  const keepExisting =
+    existing != null &&
+    !(aligned && !existing.aligned && startIndex === 0);
+  const merged: Int16Array[] = keepExisting ? [...existing.chunks] : [];
+  const mergedTexts: string[] = keepExisting ? [...existing.texts] : [];
+  const mergedWordCues: WordCue[][] = keepExisting
     ? existing.wordCues.map((cues) => cues.map((cue) => ({ ...cue })))
     : [];
   for (let i = 0; i < newChunks.length; i++) {
-    merged[startIndex + i] = newChunks[i]!;
+    merged[startIndex + i] = toOwnedInt16(newChunks[i]!);
     const t = newTexts[i];
     if (typeof t === 'string' && t) mergedTexts[startIndex + i] = t;
     const cues = newWordCues[i];
     if (cues?.length) {
       mergedWordCues[startIndex + i] = cues.map((cue) => ({ ...cue }));
+    } else if (!aligned) {
+      mergedWordCues[startIndex + i] = [];
     }
   }
-  const dense: Float32Array[] = [];
+  const dense: Int16Array[] = [];
   const denseTexts: string[] = [];
   const denseWordCues: WordCue[][] = [];
   for (let i = 0; i < merged.length; i++) {
@@ -171,14 +194,16 @@ export function cacheMergeChunks(
       (mergedWordCues[i] || []).map((cue) => ({ ...cue })),
     );
   }
+  const mergedAligned = keepExisting ? existing.aligned && aligned : aligned;
   cacheSetChunks(
     key,
     dense,
     sampleRate || existing?.sampleRate || 44_100,
-    complete || existing?.complete || false,
-    Math.max(total || 0, existing?.total || 0, dense.length),
+    complete || (keepExisting && existing.complete) || false,
+    Math.max(total || 0, (keepExisting ? existing.total : 0) || 0, dense.length),
     denseTexts,
     denseWordCues,
+    mergedAligned,
   );
 }
 

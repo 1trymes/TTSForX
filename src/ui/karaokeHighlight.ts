@@ -27,6 +27,49 @@ let hostPrevPosition = '';
 let revealFrame: number | null = null;
 let textObserver: MutationObserver | null = null;
 let domDirty = false;
+let lastUserScrollAt = 0;
+let lastWordWasInView = false;
+let scrollListenersBound = false;
+
+const USER_SCROLL_COOLDOWN_MS = 2_500;
+
+function onUserScrollGesture(): void {
+  lastUserScrollAt = Date.now();
+}
+
+function bindScrollGuards(): void {
+  if (scrollListenersBound || typeof window === 'undefined') return;
+  scrollListenersBound = true;
+  window.addEventListener('wheel', onUserScrollGesture, { passive: true });
+  window.addEventListener('touchmove', onUserScrollGesture, { passive: true });
+}
+
+function unbindScrollGuards(): void {
+  if (!scrollListenersBound || typeof window === 'undefined') return;
+  scrollListenersBound = false;
+  window.removeEventListener('wheel', onUserScrollGesture);
+  window.removeEventListener('touchmove', onUserScrollGesture);
+}
+
+/**
+ * Pure helper for gentle long-post auto-scroll. Nudges the viewport only when
+ * the user was actively reading along (previous word visible) and the new word
+ * crosses near or just past the lower viewport edge.
+ */
+export function computeKaraokeAutoScrollDelta(
+  wordTop: number,
+  wordBottom: number,
+  viewportHeight: number,
+  previousWasInView: boolean,
+): number {
+  if (!previousWasInView || viewportHeight < 240) return 0;
+  const comfortBottom = viewportHeight * 0.85;
+  if (wordBottom <= comfortBottom) return 0;
+  // Ignore words far off-screen (e.g., if the user jumped elsewhere).
+  if (wordTop > viewportHeight + 220) return 0;
+  const targetTop = viewportHeight * 0.35;
+  return Math.max(0, Math.round(wordTop - targetTop));
+}
 
 export type KaraokePlacementMotion = 'none' | 'snap' | 'morph';
 
@@ -140,6 +183,31 @@ function placePillOver(word: DomWord, morph: boolean): void {
     return;
   }
 
+  const firstRect = wordRects[0]!;
+  const lastRect = wordRects[wordRects.length - 1]!;
+  const viewportHeight =
+    typeof window !== 'undefined' ? window.innerHeight || 0 : 0;
+  const inView =
+    viewportHeight > 0 &&
+    firstRect.bottom > 0 &&
+    firstRect.top < viewportHeight;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.scrollBy === 'function' &&
+    Date.now() - lastUserScrollAt >= USER_SCROLL_COOLDOWN_MS
+  ) {
+    const delta = computeKaraokeAutoScrollDelta(
+      firstRect.top,
+      lastRect.bottom,
+      viewportHeight,
+      lastWordWasInView,
+    );
+    if (delta > 0) {
+      window.scrollBy({ top: delta, behavior: 'smooth' });
+    }
+  }
+  lastWordWasInView = inView;
+
   const padX = 3;
   const padY = 1;
   const previousCount = pills.length;
@@ -226,6 +294,8 @@ export function startKaraoke(
   alignMap = alignPreparedWordsToDom(preparedWords, domWords);
   activeDomIndex = -1;
   domDirty = false;
+  lastWordWasInView = false;
+  bindScrollGuards();
   observeTextRoots(roots);
 }
 
@@ -249,9 +319,11 @@ export function updateKaraoke(preparedWordIndex: number | null): void {
 
 export function stopKaraoke(): void {
   teardownHost();
+  unbindScrollGuards();
   textObserver?.disconnect();
   textObserver = null;
   domDirty = false;
+  lastWordWasInView = false;
   articleEl = null;
   textRoots = [];
   preparedWords = [];

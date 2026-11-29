@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { tokenizeWords } from '../src/tts/karaokeCues';
+import { prepareTextForSpeech } from '../src/tts/prepareText';
+import { alignPreparedWordsToDom, buildDomWords } from '../src/ui/domWordMap';
 import { mountSpeakerButton, extractTweetText, registerPlayHandler, setButtonError, setButtonState } from '../src/ui/speakerButton';
 import { SELECTORS } from '../src/x/selectors';
 
@@ -129,5 +132,49 @@ describe('X post layouts', () => {
     mountSpeakerButton(article);
     expect(extractTweetText(article)).toBe('Legacy post.');
     expect(article.querySelector('.ttsx-speaker-btn')).not.toBeNull();
+  });
+
+  it('skips each rendered segment of an X status link during playback', async () => {
+    const article = modernPost(
+      `<div data-testid="tweetText">He wrote about it (<a href="/author/status/42">` +
+      '<span aria-hidden="true" style="opacity:0">https://</span>x.com/author/' +
+      '<span aria-hidden="true" style="opacity:0">status/42?s=20</span>' +
+      '<span aria-hidden="true">…</span></a>) and followed up.</div>',
+    );
+    const root = article.querySelector<HTMLElement>(SELECTORS.tweetText)!;
+    Object.defineProperty(root, 'innerText', {
+      value: 'He wrote about it (\nhttps://\nx.com/author/\nstatus/42?s=20\n…) and followed up.',
+    });
+    const play = vi.fn();
+    registerPlayHandler(play);
+    mountSpeakerButton(article);
+    article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!.click();
+    await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const spoken = prepareTextForSpeech(play.mock.calls[0]![0]);
+    expect(spoken).toBe('He wrote about it and followed up.');
+
+    const visible = buildDomWords(root);
+    const mapped = alignPreparedWordsToDom(tokenizeWords(spoken), visible);
+    expect(mapped.map((index) => visible[index]?.text)).toEqual(
+      ['He', 'wrote', 'about', 'it', 'and', 'followed', 'up.'],
+    );
+    expect(visible.flatMap((word) => word.fragments).some(
+      (fragment) => fragment.node.parentElement?.closest('a'),
+    )).toBe(false);
+  });
+
+  it('omits linked labels while keeping matching plain text and X tags', () => {
+    const article = modernPost(modernText(
+      'Read more. <a href="https://example.com">Read more</a> <a href="/alice">@alice</a> tagged <a href="/hashtag/Voice">#Voice</a> and <a href="/search?q=%24NVDA">$NVDA</a>.',
+    ));
+    expect(prepareTextForSpeech(extractTweetText(article))).toBe(
+      'Read more. alice tagged Voice and NVDA.',
+    );
+  });
+
+  it('does not mount a speaker when the post contains just a link', () => {
+    const article = modernPost(modernText('<a href="https://t.co/abc">example.com/story…</a>'));
+    mountSpeakerButton(article);
+    expect(article.querySelector('.ttsx-speaker-btn')).toBeNull();
   });
 });

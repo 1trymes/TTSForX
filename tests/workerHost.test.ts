@@ -311,4 +311,58 @@ describe('TtsWorkerHost', () => {
       vi.useRealTimers();
     }
   });
+
+  it('unloads an idle worker to free VRAM and respawns cleanly on the next request', async () => {
+    vi.useFakeTimers();
+    try {
+      const output: Array<Record<string, unknown>> = [];
+      const workers: FakeWorker[] = [];
+      const host = new TtsWorkerHost(
+        (message) => output.push(message),
+        () => {
+          const worker = new FakeWorker();
+          workers.push(worker);
+          return worker as unknown as Worker;
+        },
+        60_000,
+      );
+
+      host.handleMessage({
+        type: 'generate',
+        sid: 'tab-a',
+        id: 1,
+        text: 'hello',
+        priority: 1,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      workers[0]!.emit({ type: 'ready', device: 'webgpu' });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstWorkerId = workers[0]!.sent.find((m) => m.type === 'generate')!.id;
+      workers[0]!.emit({ type: 'audio-done', id: firstWorkerId, complete: true, total: 1 });
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(workers[0]!.terminated).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(workers[0]!.terminated).toBe(true);
+      expect(output.at(-1)).toEqual({ type: 'model-unloaded' });
+
+      // Next explicit request respawns cleanly.
+      host.handleMessage({
+        type: 'generate',
+        sid: 'tab-a',
+        id: 2,
+        text: 'again',
+        priority: 1,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(workers).toHaveLength(2);
+      workers[1]!.emit({ type: 'ready', device: 'webgpu' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(workers[1]!.sent.some((m) => m.type === 'generate')).toBe(true);
+      host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

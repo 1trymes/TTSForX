@@ -5,10 +5,11 @@ import { debugHandledFailure } from '../diagnostics';
 import { cacheClear, cacheChunkCount, cacheKey } from './cache';
 import { engine } from './engine';
 import { hardwareBudget } from './hardware';
-import { normalizeTtsLanguage } from './languages';
+import { resolveTtsLanguage } from './languages';
 import { prepareTextForSpeech } from './prepareText';
 import { QuietWork } from './quietWork';
 import { getSettings, loadSettings, onSettingsChange, resolveVoice } from './settings';
+import { readingLanguage } from '../x/textRoot';
 
 const MAX_WARM_CHARS = 12_000;
 const visible = new Set<HTMLElement>();
@@ -128,8 +129,7 @@ async function pump(signal: AbortSignal): Promise<'more' | 'done' | 'retry'> {
       const raw = extractTweetText(article);
       const prepared = prepareTextForSpeech(raw);
       if (!prepared || prepared.length > MAX_WARM_CHARS) continue;
-      const language = normalizeTtsLanguage(article
-        .querySelector<HTMLElement>('[data-testid="tweetText"][lang]')?.getAttribute('lang'));
+      const language = resolveTtsLanguage(readingLanguage(article), prepared);
       const key = cacheKey(prepared, resolveVoice(settings), language, settings.steps);
       if (cacheChunkCount(key) >= budget.warmChunks) continue;
       activeArticle = article;

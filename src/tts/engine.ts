@@ -30,8 +30,8 @@ import {
   type Settings,
 } from './settings';
 import { DEFAULT_VOICE } from './voices';
-import { applyMediaPlaybackRate, pcmToWavUrl } from './wav';
-import { decodePcm16Base64 } from './pcmTransport';
+import { applyMediaPlaybackRate, pcmToWavUrl, type PcmSamples } from './wav';
+import { decodePcm16Int16Base64, float32ToInt16Pcm } from './pcmTransport';
 import { acknowledgeDisconnectError } from '../runtime/disconnect';
 
 export interface PlayOptions {
@@ -42,6 +42,8 @@ export interface PlayOptions {
   volume?: number;
   /** Supertonic 3 flow-matching quality iterations (5-12). */
   steps?: number;
+  /** Compute Whisper word timestamps for karaoke (defaults to settings.karaoke). */
+  align?: boolean;
   /** When true, do not emit loading/playing UI state (prefetch). */
   silent?: boolean;
   /** Prefetch: only synthesize this many chunks (usually 1–2). */
@@ -53,17 +55,18 @@ export interface PlayOptions {
 }
 
 interface GenOut {
-  chunks: Float32Array[];
+  chunks: PcmSamples[];
   texts: string[];
   wordCues: WordCue[][];
   sampleRate: number;
   complete: boolean;
+  aligned: boolean;
   total: number;
   startChunk: number;
 }
 
 type ChunkListener = (
-  samples: Float32Array,
+  samples: PcmSamples,
   sampleRate: number,
   index: number,
   total: number,
@@ -72,11 +75,12 @@ type ChunkListener = (
 ) => void;
 
 interface PendingGen {
-  parts: Map<number, Float32Array>;
+  parts: Map<number, PcmSamples>;
   texts: Map<number, string>;
   wordCues: Map<number, WordCue[]>;
   sampleRate: number;
   startChunk: number;
+  aligned: boolean;
   resolve: (out: GenOut) => void;
   reject: (message: string) => void;
   chunkListeners: Set<ChunkListener>;
@@ -103,7 +107,7 @@ export type EngineState =
   | { status: 'error'; message: string };
 
 interface PlayClip {
-  samples: Float32Array;
+  samples: PcmSamples;
   sampleRate: number;
   duration: number;
   text: string;
@@ -421,11 +425,13 @@ class TtsEngine {
     const voice = opts.voice ?? resolveVoice(this.settings) ?? DEFAULT_VOICE;
     const language = normalizeTtsLanguage(opts.language);
     const steps = normalizeGenerationSteps(opts.steps ?? this.settings.steps);
+    const wantAlign = opts.align ?? this.settings.karaoke;
     const key = cacheKey(spoken, voice, language, steps);
     const maxChunks = opts.maxChunks;
     const startChunk = Math.max(0, opts.startChunk ?? 0);
 
-    const hit = cacheGet(key);
+    const rawHit = cacheGet(key);
+    const hit = rawHit && (!wantAlign || rawHit.aligned) ? rawHit : null;
     if (hit) {
       const have = hit.chunks.length;
       // Warm-only request satisfied when the requested window is present.
@@ -437,6 +443,7 @@ class TtsEngine {
           wordCues: hit.wordCues.slice(startChunk, startChunk + maxChunks),
           sampleRate: hit.sampleRate,
           complete: hit.complete && have >= (hit.total || have),
+          aligned: hit.aligned,
           total: hit.total || have,
           startChunk,
         };
@@ -450,6 +457,7 @@ class TtsEngine {
           wordCues: hit.wordCues,
           sampleRate: hit.sampleRate,
           complete: true,
+          aligned: hit.aligned,
           total: hit.total || have,
           startChunk: 0,
         };
@@ -463,6 +471,7 @@ class TtsEngine {
             wordCues: hit.wordCues,
             sampleRate: hit.sampleRate,
             complete: true,
+            aligned: hit.aligned,
             total: hit.total || have,
             startChunk: 0,
           };
@@ -474,6 +483,7 @@ class TtsEngine {
           voice,
           language,
           steps,
+          wantAlign,
           opts.silent ? 0 : 1,
           have,
           null,
@@ -487,6 +497,7 @@ class TtsEngine {
           wordCues: [...hit.wordCues, ...rest.wordCues],
           sampleRate: rest.sampleRate || hit.sampleRate,
           complete: rest.complete,
+          aligned: hit.aligned && rest.aligned,
           total: rest.total,
           startChunk: 0,
         };
@@ -525,7 +536,8 @@ class TtsEngine {
         } finally {
           this.uiLoads = Math.max(0, this.uiLoads - 1);
         }
-        const after = cacheGet(key);
+        const afterRaw = cacheGet(key);
+        const after = afterRaw && (!wantAlign || afterRaw.aligned) ? afterRaw : null;
         if (after?.chunks.length) {
           this.emitCachedChunks(after, opts.onChunk);
           if (after.complete) {
@@ -535,6 +547,7 @@ class TtsEngine {
               wordCues: after.wordCues,
               sampleRate: after.sampleRate,
               complete: true,
+              aligned: after.aligned,
               total: after.total || after.chunks.length,
               startChunk: 0,
             };
@@ -546,6 +559,7 @@ class TtsEngine {
             voice,
             language,
             steps,
+            wantAlign,
             1,
             have,
             null,
@@ -559,6 +573,7 @@ class TtsEngine {
             wordCues: [...after.wordCues, ...rest.wordCues],
             sampleRate: rest.sampleRate || after.sampleRate,
             complete: rest.complete,
+            aligned: after.aligned && rest.aligned,
             total: rest.total,
             startChunk: 0,
           };
@@ -567,10 +582,11 @@ class TtsEngine {
       }
     }
 
+    const alignTag = wantAlign ? 'a1' : 'a0';
     const jobKey =
       maxChunks != null
-        ? `${key}|w${startChunk}:${maxChunks}`
-        : `${key}|f${startChunk}`;
+        ? `${key}|w${alignTag}:${startChunk}:${maxChunks}`
+        : `${key}|f${alignTag}:${startChunk}`;
 
     let shared = this.inflight.get(jobKey);
     if (!shared) {
@@ -581,6 +597,7 @@ class TtsEngine {
         voice,
         language,
         steps,
+        wantAlign,
         priority,
         startChunk,
         maxChunks ?? null,
@@ -653,6 +670,7 @@ class TtsEngine {
     voice: string,
     language: string,
     steps: number,
+    align: boolean,
     priority: number,
     startChunk: number,
     maxChunks: number | null,
@@ -695,6 +713,7 @@ class TtsEngine {
               wordCues: new Map(),
               sampleRate: 44_100,
               startChunk,
+              aligned: align,
               resolve: res,
               reject: (m) => rej(new Error(m)),
               chunkListeners: listeners,
@@ -708,6 +727,7 @@ class TtsEngine {
             voice,
             language,
             steps,
+            align,
             speed: 1,
             startChunk,
             maxChunks: maxChunks ?? undefined,
@@ -724,6 +744,7 @@ class TtsEngine {
             result.total,
             result.texts,
             result.wordCues,
+            result.aligned,
           );
           return result;
         },
@@ -1518,6 +1539,9 @@ class TtsEngine {
           this.setState({ status: 'idle' });
         }
         break;
+      case 'model-unloaded':
+        this.modelReady = false;
+        break;
       case 'audio-chunk': {
         const id = Number(data.id);
         const pending = this.pending.get(id);
@@ -1525,8 +1549,8 @@ class TtsEngine {
         const samples =
           data.encoding === 'pcm-s16le-base64' &&
           typeof data.samples === 'string'
-            ? decodePcm16Base64(data.samples)
-            : toF32(data.samples);
+            ? decodePcm16Int16Base64(data.samples)
+            : toPcmSamples(data.samples);
         if (!samples.length) {
           this.pending.delete(id);
           pending.reject(
@@ -1554,12 +1578,17 @@ class TtsEngine {
         const chunkText =
           typeof data.text === 'string' ? data.text : undefined;
         if (chunkText) pending.texts.set(index, chunkText);
-        const wordCues = toWordCues(
-          data.wordCues,
-          chunkText ?? '',
-          samples.length / sampleRate,
-        );
-        if (tokenizeWords(chunkText ?? '').length !== wordCues.length) {
+        const wordCues = pending.aligned
+          ? toWordCues(
+              data.wordCues,
+              chunkText ?? '',
+              samples.length / sampleRate,
+            )
+          : [];
+        if (
+          pending.aligned &&
+          tokenizeWords(chunkText ?? '').length !== wordCues.length
+        ) {
           this.pending.delete(id);
           pending.reject(
             `Word timing metadata is incomplete for chunk ${index + 1}`,
@@ -1591,6 +1620,7 @@ class TtsEngine {
           wordCues,
           sampleRate: pending.sampleRate,
           complete: data.complete !== false,
+          aligned: pending.aligned,
           total: Number(data.total) || chunks.length + pending.startChunk,
           startChunk: pending.startChunk,
         });
@@ -1646,20 +1676,21 @@ class TtsEngine {
   }
 }
 
-function toF32(samples: unknown): Float32Array {
-  if (samples instanceof Float32Array) return samples;
+function toPcmSamples(samples: unknown): Int16Array {
+  if (samples instanceof Int16Array) return samples;
+  if (samples instanceof Float32Array) return float32ToInt16Pcm(samples);
   if (!Array.isArray(samples) && !ArrayBuffer.isView(samples)) {
-    return new Float32Array();
+    return new Int16Array();
   }
   try {
-    return new Float32Array(samples as ArrayLike<number>);
+    return float32ToInt16Pcm(new Float32Array(samples as ArrayLike<number>));
   } catch {
-    return new Float32Array();
+    return new Int16Array();
   }
 }
 
 function toClip(
-  samples: Float32Array,
+  samples: PcmSamples,
   sampleRate: number,
   text: string,
   index: number,
@@ -1667,15 +1698,15 @@ function toClip(
   wordOffset: number,
   wordCues: WordCue[],
 ): PlayClip {
-  const f32 = toF32(samples);
+  const pcm = toPcmSamples(samples);
   const rate =
     Number.isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 96000
       ? sampleRate
       : 44_100;
   return {
-    samples: f32,
+    samples: pcm,
     sampleRate: rate,
-    duration: f32.length / rate,
+    duration: pcm.length / rate,
     text,
     index,
     total,

@@ -167,4 +167,48 @@ describe('speculative generation cancellation', () => {
     await flush();
     expect(sent.filter(m => m.type === 'generate')).toHaveLength(1);
   });
+
+  it('clears modelReady on idle model-unloaded and skips alignment when align is false', async () => {
+    const unaligned = engine.synthesize('preview voice', { align: false });
+    await flush();
+    receive({ type: 'offscreen-ready' });
+    await flush();
+    const first = sent.at(-1)!;
+    expect(first).toMatchObject({ type: 'generate', align: false });
+    receive({ type: 'ready', device: 'webgpu' });
+    expect(engine.isModelReady()).toBe(true);
+
+    const { encodePcm16Base64 } = await import('../src/tts/pcmTransport');
+    const encoded = encodePcm16Base64(new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    receive({
+      type: 'audio-chunk',
+      id: first.id,
+      index: 0,
+      total: 1,
+      text: 'preview voice',
+      samples: encoded,
+      encoding: 'pcm-s16le-base64',
+      length: 4,
+      sampleRate: 44_100,
+      wordCues: [],
+      aligned: false,
+    });
+    receive({ type: 'audio-done', id: first.id, complete: true, total: 1 });
+    const result = await unaligned;
+    expect(result.aligned).toBe(false);
+    expect(result.chunks[0]).toBeInstanceOf(Int16Array);
+
+    // Idle unload marks modelReady=false without entering an error state.
+    receive({ type: 'model-unloaded' });
+    expect(engine.isModelReady()).toBe(false);
+    expect(engine.getState().status).not.toBe('error');
+
+    // Requesting aligned playback for the same text upgrades the unaligned cache entry.
+    const alignedReq = engine.synthesize('preview voice', { align: true }).catch(e => e.message);
+    await flush();
+    const second = sent.at(-1)!;
+    expect(second).toMatchObject({ type: 'generate', align: true, text: 'preview voice' });
+    receive({ type: 'error', id: second.id, message: 'cancelled' });
+    await alignedReq;
+  });
 });

@@ -5,6 +5,7 @@ export const SELECTORS = {
   /** The post's text node(s). Quote-tweets and threads may contain several. */
   tweetText: '[data-testid="tweetText"]',
   modernTweetText: 'div[dir="auto"].whitespace-pre-wrap.wrap-break-word',
+  showMore: '[data-testid="tweet-text-show-more-link"]',
   /** Quoted post card (exclude its text from read-aloud). */
   quoteTweet: '[data-testid="quoteTweet"]',
   /** The reply/repost/like/share action row. */

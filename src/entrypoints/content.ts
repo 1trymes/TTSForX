@@ -8,7 +8,7 @@ import { registerExtensionEvent } from '../runtime/extensionEvent';
 import { cacheStats } from '../tts/cache';
 import { engine } from '../tts/engine';
 import { locateWords } from '../tts/karaokeCues';
-import { normalizeTtsLanguage } from '../tts/languages';
+import { resolveTtsLanguage } from '../tts/languages';
 import { prefetchDebug, startPrefetch } from '../tts/prefetch';
 import { prepareTextForSpeech } from '../tts/prepareText';
 import {
@@ -25,6 +25,12 @@ import {
   stopKaraoke,
   updateKaraoke,
 } from '../ui/karaokeHighlight';
+import {
+  clearMediaSession,
+  extractPostMediaMetadata,
+  updateMediaSession,
+  type PostMediaMetadata,
+} from '../ui/mediaSession';
 import {
   closePopover,
   openSettingsPopover,
@@ -43,11 +49,13 @@ import {
 } from '../ui/speakerButton';
 import { applyTheme, syncActionIconColor } from '../ui/theme';
 import {
+  isWordPickerActive,
   startFeedWordPicker,
   startWordPicker,
   stopWordPicker,
 } from '../ui/wordPicker';
 import { startObserver, scheduleScan } from '../x/observer';
+import { readingLanguage } from '../x/textRoot';
 
 export default defineContentScript({
   matches: ['https://x.com/*', 'https://twitter.com/*'],
@@ -57,6 +65,7 @@ export default defineContentScript({
     ctx.onInvalidated(() => {
       engine.dispose();
       disposeSettings();
+      clearMediaSession();
       closePopover();
       stopWordPicker();
       stopKaraoke();
@@ -101,6 +110,7 @@ export default defineContentScript({
       words: string[];
       wordStarts: number[];
       language: string;
+      mediaMeta: PostMediaMetadata;
       startWord: number;
     }
 
@@ -141,12 +151,11 @@ export default defineContentScript({
       broadcastPreviewState(state);
     }
 
-    function languageForArticle(article: HTMLElement): string {
-      return normalizeTtsLanguage(
-        article
-          .querySelector<HTMLElement>('[data-testid="tweetText"][lang]')
-          ?.getAttribute('lang'),
-      );
+    function languageForArticle(
+      article: HTMLElement,
+      preparedText: string,
+    ): string {
+      return resolveTtsLanguage(readingLanguage(article), preparedText);
     }
 
     function makeReadingRequest(
@@ -163,13 +172,15 @@ export default defineContentScript({
         preparedText,
         words: positions.map((position) => position.text),
         wordStarts: positions.map((position) => position.start),
-        language: languageForArticle(article),
+        language: languageForArticle(article, preparedText),
+        mediaMeta: extractPostMediaMetadata(article, preparedText),
         startWord: 0,
       };
     }
 
     function clearActiveReadingUi(): void {
       stopKaraoke();
+      clearMediaSession();
       setButtonState(activeBtn, 'idle');
       activeBtn = null;
       activeArticle = null;
@@ -267,6 +278,21 @@ export default defineContentScript({
     ctx.addEventListener(window, 'pagehide', () => {
       stopWordPicker();
       stopActivePlayback();
+    });
+    ctx.addEventListener(document, 'keydown', (event) => {
+      if ((event as KeyboardEvent).key !== 'Escape') return;
+      if (!playbackMode || isWordPickerActive()) return;
+      if (document.querySelector('.ttsx-popover, [role="dialog"]')) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.matches('input, textarea, select') ||
+          target.closest('[contenteditable="true"]'))
+      ) {
+        return;
+      }
+      stopActivePlayback({ forgetReading: false, closeSettings: false });
     });
     ctx.addEventListener(
       document,
@@ -377,15 +403,39 @@ export default defineContentScript({
         setButtonState(activeBtn, 'loading', state.progress);
       } else if (state.status === 'playing') {
         setButtonState(activeBtn, 'playing', state.progress);
+        if (currentReading) {
+          updateMediaSession('playing', currentReading.mediaMeta, {
+            onPlay: () => void engine.resume(),
+            onPause: () => engine.pause(),
+            onStop: () =>
+              stopActivePlayback({
+                forgetReading: false,
+                closeSettings: false,
+              }),
+          });
+        }
       } else if (state.status === 'paused') {
         setButtonState(activeBtn, 'paused', state.progress);
+        if (currentReading) {
+          updateMediaSession('paused', currentReading.mediaMeta, {
+            onPlay: () => void engine.resume(),
+            onPause: () => engine.pause(),
+            onStop: () =>
+              stopActivePlayback({
+                forgetReading: false,
+                closeSettings: false,
+              }),
+          });
+        }
       } else if (state.status === 'error') {
+        clearMediaSession();
         setButtonError(activeBtn, state.message);
         debugHandledFailure('engine error', state.message);
         activeBtn = null;
         activeArticle = null;
         playbackMode = null;
       } else if (state.status === 'idle') {
+        clearMediaSession();
         setButtonState(activeBtn, 'idle');
         activeBtn = null;
         activeArticle = null;
@@ -476,6 +526,7 @@ export default defineContentScript({
         .play(PREVIEW_TEXT, {
           voice,
           language: 'en',
+          align: false,
         })
         .catch((error) => {
           const message =

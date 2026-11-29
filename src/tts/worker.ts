@@ -18,7 +18,6 @@ import {
 import { ALL_VOICE_IDS, DEFAULT_VOICE } from './voices';
 import {
   alignWordsToAudio,
-  loadWordAligner,
   WORD_ALIGNER_MODEL,
 } from './wordAlignment';
 import type { WordCue } from './karaokeCues';
@@ -28,8 +27,7 @@ const MODEL = `Supertone/supertonic-3@${SUPERTONIC3_REVISION.slice(0, 8)}`;
 
 let tts: Supertonic3 | null = null;
 let loadingPromise: Promise<Supertonic3> | null = null;
-let fullLoadingPromise: Promise<void> | null = null;
-let fullyReady = false;
+let readySent = false;
 
 /** Incremented by cancel/new generate; only the latest epoch may emit audio. */
 let generationEpoch = 0;
@@ -49,6 +47,7 @@ type MsgOut =
       sampleRate: number;
       length: number;
       wordCues: WordCue[];
+      aligned: boolean;
     }
   | {
       type: 'audio-done';
@@ -72,7 +71,13 @@ function throwIfCancelled(epoch: number): void {
 }
 
 function load(): Promise<Supertonic3> {
-  if (tts) return Promise.resolve(tts);
+  if (tts) {
+    if (!readySent) {
+      readySent = true;
+      send({ type: 'ready', device: DEVICE, model: MODEL });
+    }
+    return Promise.resolve(tts);
+  }
   if (loadingPromise) return loadingPromise;
 
   send({ type: 'loading', device: DEVICE, model: MODEL });
@@ -86,46 +91,25 @@ function load(): Promise<Supertonic3> {
   })
     .then(async (model) => {
       // All ten official styles total only a few MB. Persist and materialize
-      // them during background warm-up so changing voice never adds a click-
-      // time network request or JSON-to-tensor conversion.
+      // them during warm-up so changing voice never adds a click-time network
+      // request or JSON-to-tensor conversion. Whisper Tiny loads lazily only
+      // when aligned karaoke cues are requested.
       await Promise.all(ALL_VOICE_IDS.map((voice) => model.loadStyle(voice)));
       tts = model;
+      readySent = true;
+      send({ type: 'ready', device: DEVICE, model: MODEL });
       return model;
     })
     .catch((error: unknown) => {
       loadingPromise = null;
+      send({
+        type: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
       throw error;
     });
 
   return loadingPromise;
-}
-
-function loadAll(): Promise<void> {
-  if (fullyReady) return Promise.resolve();
-  if (fullLoadingPromise) return fullLoadingPromise;
-
-  fullLoadingPromise = (async () => {
-    await load();
-    await loadWordAligner((stage) => {
-      send({
-        type: 'loading',
-        device: DEVICE,
-        model: WORD_ALIGNER_MODEL,
-        stage,
-      });
-    });
-    fullyReady = true;
-    send({ type: 'ready', device: DEVICE, model: MODEL });
-  })().catch((error: unknown) => {
-    fullLoadingPromise = null;
-    send({
-      type: 'error',
-      message: error instanceof Error ? error.message : String(error),
-    });
-    throw error;
-  });
-
-  return fullLoadingPromise;
 }
 
 function peakOk(samples: Float32Array): boolean {
@@ -144,20 +128,20 @@ async function runGenerate(msg: {
   voice: string;
   language: string;
   steps: number;
+  align: boolean;
   startChunk: number;
   maxChunks: number | null;
   epoch: number;
 }): Promise<void> {
-  const { id, text, voice, language, steps, startChunk, maxChunks, epoch } = msg;
+  const { id, text, voice, language, steps, align, startChunk, maxChunks, epoch } = msg;
   if (!text.trim()) {
     send({ type: 'error', id, message: 'No text to read.' });
     return;
   }
 
   throwIfCancelled(epoch);
-  await loadAll();
-  const model = tts;
-  if (!model) throw new Error('TTS model is not ready');
+  const model = await load();
+  throwIfCancelled(epoch);
   const style = await model.loadStyle(voice);
   throwIfCancelled(epoch);
 
@@ -193,21 +177,23 @@ async function runGenerate(msg: {
     }
 
     const samples = audio.samples;
-    const wordCues = await alignWordsToAudio(
-      chunkText,
-      samples,
-      audio.sampleRate,
-      language,
-      (stage) => {
-        send({
-          type: 'loading',
-          device: DEVICE,
-          model: WORD_ALIGNER_MODEL,
-          stage,
-        });
-      },
-      () => cancelled(epoch),
-    );
+    const wordCues = align
+      ? await alignWordsToAudio(
+          chunkText,
+          samples,
+          audio.sampleRate,
+          language,
+          (stage) => {
+            send({
+              type: 'loading',
+              device: DEVICE,
+              model: WORD_ALIGNER_MODEL,
+              stage,
+            });
+          },
+          () => cancelled(epoch),
+        )
+      : [];
     throwIfCancelled(epoch);
     send(
       {
@@ -220,6 +206,7 @@ async function runGenerate(msg: {
         sampleRate: audio.sampleRate,
         length: samples.length,
         wordCues,
+        aligned: align,
       },
       [samples.buffer as ArrayBuffer],
     );
@@ -253,7 +240,9 @@ self.onmessage = (event: MessageEvent) => {
   }
 
   if (msg.type === 'load') {
-    enqueueWork(loadAll);
+    enqueueWork(async () => {
+      await load();
+    });
     return;
   }
 
@@ -271,6 +260,7 @@ self.onmessage = (event: MessageEvent) => {
     voice,
     language: normalizeTtsLanguage(msg.language ?? SUPERTONIC3_LANGUAGE),
     steps: normalizeGenerationSteps(msg.steps),
+    align: msg.align !== false,
     startChunk: Math.max(0, Number(msg.startChunk) || 0),
     maxChunks:
       msg.maxChunks != null && Number(msg.maxChunks) > 0
