@@ -212,14 +212,13 @@ describe('speculative generation cancellation', () => {
     await alignedReq;
   });
 
-  it('emits audio immediately when pendingAlignment is true and attaches word cues asynchronously', async () => {
-    const receivedChunks: number[] = [];
-    const receivedCues: Array<{ index: number; count: number }> = [];
+  it('requires complete word cues with aligned chunks before emitting audio to playback', async () => {
+    const receivedChunks: Array<{ index: number; cueCount: number }> = [];
     const req = engine.synthesize('fast start', {
       silent: false,
       align: true,
-      onChunk: (_samples, _rate, index) => receivedChunks.push(index),
-      onCues: (index, cues) => receivedCues.push({ index, count: cues.length }),
+      onChunk: (_samples, _rate, index, _total, _text, wordCues) =>
+        receivedChunks.push({ index, cueCount: wordCues?.length ?? 0 }),
     });
     await flush();
     receive({ type: 'offscreen-ready' });
@@ -228,8 +227,48 @@ describe('speculative generation cancellation', () => {
     expect(msg).toMatchObject({
       type: 'generate',
       align: true,
-      streamAudioFirst: true,
     });
+    expect(msg.streamAudioFirst).toBeUndefined();
+
+    const { encodePcm16Base64 } = await import('../src/tts/pcmTransport');
+    const encoded = encodePcm16Base64(new Float32Array(44_100).fill(0.1));
+    receive({
+      type: 'audio-chunk',
+      id: msg.id,
+      index: 0,
+      total: 1,
+      text: 'fast start',
+      samples: encoded,
+      encoding: 'pcm-s16le-base64',
+      length: 44_100,
+      sampleRate: 44_100,
+      wordCues: [
+        { start: 0.05, end: 0.4 },
+        { start: 0.45, end: 0.9 },
+      ],
+      aligned: true,
+    });
+    expect(receivedChunks).toEqual([{ index: 0, cueCount: 2 }]);
+
+    receive({ type: 'audio-done', id: msg.id, complete: true, total: 1 });
+    const out = await req;
+    expect(out.aligned).toBe(true);
+    expect(out.wordCues[0]).toHaveLength(2);
+  });
+
+  it('rejects aligned chunks that arrive without word cues instead of starting unaligned playback', async () => {
+    const receivedChunks: number[] = [];
+    const req = engine
+      .synthesize('fast start', {
+        silent: false,
+        align: true,
+        onChunk: (_samples, _rate, index) => receivedChunks.push(index),
+      })
+      .catch((e) => e.message);
+    await flush();
+    receive({ type: 'offscreen-ready' });
+    await flush();
+    const msg = sent.at(-1)!;
 
     const { encodePcm16Base64 } = await import('../src/tts/pcmTransport');
     const encoded = encodePcm16Base64(new Float32Array(44_100).fill(0.1));
@@ -245,25 +284,9 @@ describe('speculative generation cancellation', () => {
       sampleRate: 44_100,
       wordCues: [],
       aligned: false,
-      pendingAlignment: true,
     });
-    expect(receivedChunks).toEqual([0]);
-    expect(receivedCues).toEqual([]);
 
-    receive({
-      type: 'audio-cues',
-      id: msg.id,
-      index: 0,
-      wordCues: [
-        { start: 0.05, end: 0.4 },
-        { start: 0.45, end: 0.9 },
-      ],
-    });
-    expect(receivedCues).toEqual([{ index: 0, count: 2 }]);
-
-    receive({ type: 'audio-done', id: msg.id, complete: true, total: 1 });
-    const out = await req;
-    expect(out.aligned).toBe(true);
-    expect(out.wordCues[0]).toHaveLength(2);
+    expect(await req).toBe('Word timing metadata is incomplete for chunk 1');
+    expect(receivedChunks).toEqual([]);
   });
 });

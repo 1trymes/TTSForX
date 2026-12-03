@@ -312,6 +312,50 @@ describe('TtsWorkerHost', () => {
     }
   });
 
+  it('refreshes the active timeout while lazy word-aligner weights are loading', async () => {
+    vi.useFakeTimers();
+    try {
+      const output: Array<Record<string, unknown>> = [];
+      const worker = new FakeWorker();
+      const host = new TtsWorkerHost(
+        (message) => output.push(message),
+        () => worker as unknown as Worker,
+      );
+
+      host.handleMessage({
+        type: 'generate',
+        sid: 'tab-a',
+        id: 10,
+        text: 'cold aligner load',
+        priority: 1,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      worker.emit({ type: 'ready', device: 'webgpu' });
+      await vi.advanceTimersByTimeAsync(0);
+      const workerId = worker.sent.find((message) => message.type === 'generate')!.id;
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      worker.emit({
+        type: 'loading',
+        device: 'webgpu',
+        model: 'Xenova/whisper-tiny',
+        stage: 'encoder_model_fp16.onnx 50%',
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(worker.terminated).toBe(false);
+
+      worker.emit({ type: 'audio-done', id: workerId, complete: true, total: 1 });
+      expect(output.at(-1)).toMatchObject({
+        type: 'audio-done',
+        sid: 'tab-a',
+        id: 10,
+      });
+      host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('unloads an idle worker to free VRAM and respawns cleanly on the next request', async () => {
     vi.useFakeTimers();
     try {

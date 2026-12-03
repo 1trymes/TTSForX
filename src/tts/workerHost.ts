@@ -300,6 +300,9 @@ export class TtsWorkerHost {
 
     // Model lifecycle events are shared and may update every tab's load UI.
     if (!hasId) {
+      if (this.active && (data.type === 'loading' || data.type === 'progress')) {
+        this.armActiveTimer(this.active);
+      }
       this.safeSend(data);
       return;
     }

@@ -74,20 +74,16 @@ type ChunkListener = (
   wordCues?: WordCue[],
 ) => void;
 
-type CueListener = (index: number, wordCues: WordCue[]) => void;
-
 interface PendingGen {
   parts: Map<number, PcmSamples>;
   texts: Map<number, string>;
   wordCues: Map<number, WordCue[]>;
-  pendingAlignment: Set<number>;
   sampleRate: number;
   startChunk: number;
   aligned: boolean;
   resolve: (out: GenOut) => void;
   reject: (message: string) => void;
   chunkListeners: Set<ChunkListener>;
-  cueListeners: Set<CueListener>;
 }
 
 type StateListener = (state: EngineState) => void;
@@ -185,7 +181,6 @@ class TtsEngine {
   }> = [];
   private inflight = new Map<string, Promise<GenOut>>();
   private inflightChunks = new Map<string, Set<ChunkListener>>();
-  private inflightCues = new Map<string, Set<CueListener>>();
 
   private listeners = new Set<StateListener>();
   private karaokeListeners = new Set<KaraokeListener>();
@@ -329,7 +324,6 @@ class TtsEngine {
     // rejection/finally callbacks are still draining through microtasks.
     this.inflight.clear();
     this.inflightChunks.clear();
-    this.inflightCues.clear();
   }
 
   private isCancelledError(e: unknown): boolean {
@@ -401,7 +395,6 @@ class TtsEngine {
     }
     this.inflight.clear();
     this.inflightChunks.clear();
-    this.inflightCues.clear();
     this.teardownPlaybackState();
     this.removeSettingsListener?.();
     this.removeSettingsListener = null;
@@ -415,7 +408,7 @@ class TtsEngine {
    */
   async synthesize(
     text: string,
-    opts: PlayOptions & { onChunk?: ChunkListener; onCues?: CueListener } = {},
+    opts: PlayOptions & { onChunk?: ChunkListener } = {},
   ): Promise<GenOut> {
     const epoch = this.generationEpoch;
     await loadSettings();
@@ -491,12 +484,10 @@ class TtsEngine {
           language,
           steps,
           wantAlign,
-          !opts.silent,
           opts.silent ? 0 : 1,
           have,
           null,
           opts.onChunk,
-          opts.onCues,
           key,
           opts.signal,
         );
@@ -520,14 +511,6 @@ class TtsEngine {
         this.inflightChunks.set(key, set);
       }
       set.add(opts.onChunk);
-    }
-    if (opts.onCues) {
-      let set = this.inflightCues.get(key);
-      if (!set) {
-        set = new Set();
-        this.inflightCues.set(key, set);
-      }
-      set.add(opts.onCues);
     }
 
     const silent = !!opts.silent;
@@ -577,12 +560,10 @@ class TtsEngine {
             language,
             steps,
             wantAlign,
-            true,
             1,
             have,
             null,
             opts.onChunk,
-            opts.onCues,
             key,
             opts.signal,
           );
@@ -617,11 +598,9 @@ class TtsEngine {
         language,
         steps,
         wantAlign,
-        !silent,
         priority,
         startChunk,
         maxChunks ?? null,
-        undefined,
         undefined,
         key,
         opts.signal,
@@ -633,7 +612,6 @@ class TtsEngine {
         );
         if (!hasRelatedJob) {
           this.inflightChunks.delete(key);
-          this.inflightCues.delete(key);
         }
       });
       this.inflight.set(jobKey, shared);
@@ -693,12 +671,10 @@ class TtsEngine {
     language: string,
     steps: number,
     align: boolean,
-    streamAudioFirst: boolean,
     priority: number,
     startChunk: number,
     maxChunks: number | null,
     onChunk?: ChunkListener,
-    onCues?: CueListener,
     cacheKeyForStore?: string,
     signal?: AbortSignal,
   ): Promise<GenOut> {
@@ -729,23 +705,18 @@ class TtsEngine {
           const listeners =
             this.inflightChunks.get(storeKey) ?? new Set<ChunkListener>();
           if (onChunk) listeners.add(onChunk);
-          const cueListeners =
-            this.inflightCues.get(storeKey) ?? new Set<CueListener>();
-          if (onCues) cueListeners.add(onCues);
 
           const out = new Promise<GenOut>((res, rej) => {
             this.pending.set(id, {
               parts: new Map(),
               texts: new Map(),
               wordCues: new Map(),
-              pendingAlignment: new Set(),
               sampleRate: 44_100,
               startChunk,
               aligned: align,
               resolve: res,
               reject: (m) => rej(new Error(m)),
               chunkListeners: listeners,
-              cueListeners,
             });
           });
 
@@ -757,7 +728,6 @@ class TtsEngine {
             language,
             steps,
             align,
-            streamAudioFirst,
             speed: 1,
             startChunk,
             maxChunks: maxChunks ?? undefined,
@@ -920,31 +890,12 @@ class TtsEngine {
       void this.startClip(clip, 0, volume);
     };
 
-    const onCues: CueListener = (index, wordCues) => {
-      if (gen !== this.playGen || !this.streamActive) return;
-      const copy = wordCues.map((cue) => ({ ...cue }));
-      if (this.clip?.index === index) {
-        this.clip.wordCues = copy;
-        if (this.state.status === 'playing' || this.state.status === 'paused') {
-          this.setPlaybackState(this.state.status);
-        }
-      }
-      if (this.armed?.clip.index === index) {
-        this.armed.clip.wordCues = copy.map((cue) => ({ ...cue }));
-      }
-      for (const queued of this.streamQueue) {
-        if (queued.index === index) {
-          queued.wordCues = copy.map((cue) => ({ ...cue }));
-        }
-      }
-    };
-
     try {
       // Generate the utterance continuously. Normal X posts are a single
       // chunk, preserving sentence-level prosody. Long-note chunks
       // are produced eagerly so playback has a real buffer instead of waiting
       // at every boundary.
-      await this.synthesize(text, { ...opts, silent: false, onChunk, onCues });
+      await this.synthesize(text, { ...opts, silent: false, onChunk });
       if (gen !== this.playGen) return;
       this.streamExpectMore = false;
       if (!started) {
@@ -1254,6 +1205,8 @@ class TtsEngine {
       this.pauseOffset = 0;
       this.streamActive = false;
       this.stopProgressTimer();
+      this.stopKaraokeTimer();
+      this.emitKaraoke(null);
       this.playProgress = 1;
       this.setState({ status: 'idle' });
     };
@@ -1627,21 +1580,15 @@ class TtsEngine {
         const chunkText =
           typeof data.text === 'string' ? data.text : undefined;
         if (chunkText) pending.texts.set(index, chunkText);
-        const isPendingAlignment = data.pendingAlignment === true;
-        if (isPendingAlignment) {
-          pending.pendingAlignment.add(index);
-        }
-        const wordCues =
-          pending.aligned && !isPendingAlignment
-            ? toWordCues(
-                data.wordCues,
-                chunkText ?? '',
-                samples.length / sampleRate,
-              )
-            : [];
+        const wordCues = pending.aligned
+          ? toWordCues(
+              data.wordCues,
+              chunkText ?? '',
+              samples.length / sampleRate,
+            )
+          : [];
         if (
           pending.aligned &&
-          !isPendingAlignment &&
           tokenizeWords(chunkText ?? '').length !== wordCues.length
         ) {
           this.pending.delete(id);
@@ -1653,27 +1600,6 @@ class TtsEngine {
         pending.wordCues.set(index, wordCues);
         for (const l of pending.chunkListeners) {
           l(samples, sampleRate, index, total, chunkText, wordCues);
-        }
-        break;
-      }
-      case 'audio-cues': {
-        const id = Number(data.id);
-        const pending = this.pending.get(id);
-        if (!pending) break;
-        const index = Number(data.index) || 0;
-        const part = pending.parts.get(index);
-        const chunkText = pending.texts.get(index) ?? '';
-        if (!part || !chunkText) break;
-        const wordCues = toWordCues(
-          data.wordCues,
-          chunkText,
-          part.length / pending.sampleRate,
-        );
-        if (tokenizeWords(chunkText).length !== wordCues.length) break;
-        pending.pendingAlignment.delete(index);
-        pending.wordCues.set(index, wordCues);
-        for (const l of pending.cueListeners) {
-          l(index, wordCues);
         }
         break;
       }
@@ -1696,7 +1622,7 @@ class TtsEngine {
           wordCues,
           sampleRate: pending.sampleRate,
           complete: data.complete !== false,
-          aligned: pending.aligned && pending.pendingAlignment.size === 0,
+          aligned: pending.aligned,
           total: Number(data.total) || chunks.length + pending.startChunk,
           startChunk: pending.startChunk,
         });
