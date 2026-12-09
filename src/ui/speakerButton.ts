@@ -135,6 +135,11 @@ function findActionBar(article: HTMLElement): HTMLElement | null {
  * display name or tweet body (inserting there blows vertical spacing).
  */
 function findGrokButton(row: HTMLElement): HTMLElement | null {
+  // Current X labels this control "Explain this post" (localized), but its
+  // logo identifies it even when Follow appears earlier in the same row.
+  const icon = row.querySelector('svg[data-icon="icon-logo-grok"], use[href="#icon-logo-grok"]');
+  const control = icon?.closest<HTMLElement>('a, button, div[role="button"]');
+  if (control && row.contains(control)) return control;
   for (const el of row.querySelectorAll<HTMLElement>('a, button, div[role="button"]')) {
     const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('href') || ''}`;
     if (/grok/i.test(label)) return el;
@@ -151,10 +156,8 @@ function findGrokCaretRow(
     ?.closest<HTMLElement>('button');
   const modernRow = modernMore?.parentElement;
   if (modernMore && modernRow && !modernRow.querySelector(SELECTORS.modernTweetText)) {
-    const firstAction = [...modernRow.children].find(
-      (child) => !child.classList.contains('ttsx-action') && (child.matches('button') || child.querySelector('button')),
-    );
-    return { row: modernRow, grokCell: firstAction ?? modernMore };
+    const grokCell = barCellFor(modernRow, findGrokButton(modernRow));
+    return { row: modernRow, grokCell: grokCell ?? modernMore };
   }
   const caret = article.querySelector('[data-testid="caret"]');
   if (!caret) return null;
@@ -515,10 +518,15 @@ export function mountSpeakerButton(article: HTMLElement): void {
   const btn = existing?.querySelector<HTMLButtonElement>('.ttsx-speaker-btn');
   const isHeader = !!existing?.classList.contains('ttsx-action--header');
   const correctSlot = !!existing && wantHeader === isHeader && existing.isConnected;
+  const correctPosition = !header || (
+    existing?.parentElement === header.row &&
+    existing.nextElementSibling === header.grokCell
+  );
 
   // Hot path: already in the right slot + wired — skip layout work.
   if (
     correctSlot &&
+    correctPosition &&
     btn &&
     article.hasAttribute(MARKED_ATTR) &&
     wiredButtons.has(btn)

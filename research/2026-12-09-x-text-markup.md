@@ -79,3 +79,30 @@ The rebuilt unpacked extension is in `.output/chrome-mv3`. The installed
 extension was not reloaded, and live audio playback was not exercised. The
 click-to-play-handler path was tested in the DOM regression suite. Reload
 TTSForX in the browser's extensions page, then refresh existing X tabs.
+
+## Speaker placement follow-up
+
+The user's screenshot showed `speaker, Follow, Grok, More`. The modern
+header branch used the first button-containing child as its insertion anchor.
+On status pages that child can be Follow, placing it between the speaker and
+the Grok logo. The earlier live DOM inspection also recorded that Follow and
+Grok share this header actions row.
+
+The anchor now resolves the actual Grok control by its SVG identity
+(`svg[data-icon="icon-logo-grok"]` or `use[href="#icon-logo-grok"]`), then
+finds its direct cell in the header row. Legacy Grok labels/links remain a
+fallback; headers without Grok place the speaker before More. The intended
+order is `Follow, speaker, Grok, More`.
+
+An existing wired header speaker also checks its immediate next sibling
+before taking the fast return. If X inserts Follow between it and Grok later,
+the same button is moved back beside Grok without recreating its listeners.
+
+Three new regression cases failed before the change and passed afterward:
+both Grok SVG representations with localized action labels and a preceding
+Follow button, plus late insertion of Follow while retaining the same speaker
+button. `npm test` passed all 126 tests; typecheck, Chrome production build,
+packaged-runtime verification, and `git diff --check` also passed. The local
+build is ready for an extension reload and X refresh. The screenshot and DOM
+tests establish the requested order; the installed extension was not reloaded
+for a live visual check.

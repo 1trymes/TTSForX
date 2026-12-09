@@ -10,7 +10,7 @@ import { ownShowMoreControl, readingLanguage, readingTextRoots } from '../src/x/
 function modernPost(body: string, header = true): HTMLElement {
   const article = document.createElement('article');
   article.innerHTML = `
-    ${header ? '<div class="actions"><span><button aria-label="Explain this post"></button></span><button><svg><use href="#icon-more-dots-hor"></use></svg></button></div>' : ''}
+    ${header ? '<div class="actions"><span><button aria-label="Explain this post"><svg data-icon="icon-logo-grok"></svg></button></span><button><svg><use href="#icon-more-dots-hor"></use></svg></button></div>' : ''}
     ${body}
     <div class="engagement"><div data-engagement-action="reply"><a href="/compose/post?in_reply_to=1">Reply</a></div><div data-engagement-action="like"></div><div data-engagement-action="bookmark"></div></div>`;
   document.body.append(article);
@@ -65,6 +65,38 @@ describe('X post layouts', () => {
     const article = modernPost(modernText('A reply.'), false);
     mountSpeakerButton(article);
     expect(article.querySelector('.engagement .ttsx-speaker-btn')).not.toBeNull();
+  });
+
+  it.each([
+    '<svg data-icon="icon-logo-grok"></svg>',
+    '<svg><use href="#icon-logo-grok"></use></svg>',
+  ])('places the speaker between Follow and the Grok logo in current headers (%s)', (icon) => {
+    const article = modernPost(modernText('A post with words.'));
+    const row = article.querySelector('.actions')!;
+    row.innerHTML = '<span class="follow-cell"><button aria-label="Follow @author">Follow</button></span>' +
+      `<span class="grok-cell"><button aria-label="Diesen Post erklären">${icon}</button></span>` +
+      '<button class="more"><svg><use href="#icon-more-dots-hor"></use></svg></button>';
+    mountSpeakerButton(article);
+    mountSpeakerButton(article);
+    const cell = article.querySelector('.ttsx-action')!;
+    expect(cell.parentElement).toBe(row);
+    expect(cell.previousElementSibling).toBe(row.querySelector('.follow-cell'));
+    expect(cell.nextElementSibling).toBe(row.querySelector('.grok-cell'));
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
+  });
+
+  it('reseats an existing speaker beside Grok when Follow is inserted later', () => {
+    const article = modernPost(modernText('A post with words.'));
+    mountSpeakerButton(article);
+    const button = article.querySelector('.ttsx-speaker-btn');
+    const cell = article.querySelector('.ttsx-action')!;
+    const grok = cell.nextElementSibling!;
+    grok.insertAdjacentHTML('beforebegin', '<span class="follow-cell"><button>Follow</button></span>');
+    mountSpeakerButton(article);
+    expect(cell.nextElementSibling).toBe(grok);
+    expect(cell.previousElementSibling).toBe(article.querySelector('.follow-cell'));
+    expect(article.querySelector('.ttsx-speaker-btn')).toBe(button);
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
   });
 
   it.each(['wrap-anywhere', ''])('reads the current X text layout with wrapping class "%s"', async (wrap) => {
