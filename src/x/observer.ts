@@ -3,7 +3,7 @@
  *
  * X.com mutates constantly (ads, counters, virtualized feed). Scanning the
  * whole document on every mutation melts the tab. We:
- *  - debounce scans (~350ms)
+ *  - batch changed articles before the next paint
  *  - prefer mounting only newly added <article> nodes
  *  - fall back to a full scan rarely (boot / navigation / idle catch-up)
  */
@@ -14,13 +14,14 @@ import { SELECTORS } from './selectors';
 import type { ContentScriptContext } from 'wxt/utils/content-script-context';
 
 const WATCHED_ATTR = 'data-ttsx-watched';
-/** Coalesce mutation storms; X fires hundreds per second while scrolling. */
+/** Keep full-document scans debounced; article repairs use a shared frame. */
 const SCAN_DEBOUNCE_MS = 350;
 /** Periodic full scan to catch anything the incremental path missed. */
 const FULL_SCAN_IDLE_MS = 4000;
 
 let observer: MutationObserver | null = null;
 let debounceTimer: number | null = null;
+let articleFrame: number | null = null;
 let fullScanTimer: number | null = null;
 let pendingArticles = new Set<HTMLElement>();
 let wantFullScan = false;
@@ -45,8 +46,15 @@ function mountOne(tweet: HTMLElement): boolean {
 }
 
 function runScan(reason: string): void {
+  if (debounceTimer != null) clearTimeout(debounceTimer);
   debounceTimer = null;
+  if (articleFrame != null) cancelAnimationFrame(articleFrame);
+  articleFrame = null;
   if (!context || context.isInvalid) return;
+  if (document.hidden) {
+    wantFullScan = true;
+    return;
+  }
   let mounted = 0;
 
   if (wantFullScan || reason.startsWith('boot') || reason === 'nav') {
@@ -85,6 +93,17 @@ function queueScan(reason: string, full = false): void {
     () => runScan(reason),
     SCAN_DEBOUNCE_MS,
   );
+}
+
+/** Newly rendered posts should get their control in the same paint. */
+function queueArticleScan(reason: string): void {
+  if (!context || context.isInvalid || articleFrame != null) return;
+  articleFrame = context.requestAnimationFrame(() => runScan(reason));
+}
+
+function isOwnUi(node: Node): boolean {
+  const element = node instanceof Element ? node : node.parentElement;
+  return !!element?.closest('[data-ttsx-root], .ttsx-karaoke-host');
 }
 
 function collectArticles(root: Node, into: Set<HTMLElement>): void {
@@ -136,7 +155,16 @@ export function startObserver(ctx: ContentScriptContext): void {
   observer = new MutationObserver((records) => {
     if (document.hidden) return;
     let sawArticle = false;
+    let sawExternalChange = false;
     for (const rec of records) {
+      // Icons, progress rings, and karaoke must not schedule their own scans.
+      if (isOwnUi(rec.target)) continue;
+      const changed = [...rec.addedNodes, ...rec.removedNodes];
+      const lostControl = [...rec.removedNodes].some(
+        (node) => !node.isConnected && node instanceof Element && node.matches('.ttsx-action'),
+      );
+      if (changed.length && changed.every(isOwnUi) && !lostControl) continue;
+      sawExternalChange = true;
       for (const node of rec.addedNodes) {
         collectArticles(node, pendingArticles);
         if (pendingArticles.size) sawArticle = true;
@@ -150,22 +178,29 @@ export function startObserver(ctx: ContentScriptContext): void {
         }
       }
     }
-    if (sawArticle) queueScan('mutation-add', false);
-    else scheduleFullCatchUp();
+    if (sawArticle) queueArticleScan('mutation-add');
+    else if (sawExternalChange) scheduleFullCatchUp();
   });
   observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
   });
   hookNavigation(ctx);
+  ctx.addEventListener(document, 'visibilitychange', () => {
+    if (document.hidden) return;
+    wantFullScan = true;
+    queueArticleScan('visible');
+  });
 }
 
 function stopObserver(): void {
   observer?.disconnect();
   observer = null;
   if (debounceTimer != null) clearTimeout(debounceTimer);
+  if (articleFrame != null) cancelAnimationFrame(articleFrame);
   if (fullScanTimer != null) clearTimeout(fullScanTimer);
   debounceTimer = null;
+  articleFrame = null;
   fullScanTimer = null;
   pendingArticles.clear();
   wantFullScan = false;

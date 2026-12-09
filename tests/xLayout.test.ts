@@ -99,6 +99,65 @@ describe('X post layouts', () => {
     expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
   });
 
+  it('keeps one running spinner through repeated loading updates', () => {
+    const article = modernPost(modernText('A post with words.'));
+    mountSpeakerButton(article);
+    const button = article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!;
+    setButtonState(button, 'loading', 0);
+    const spinner = button.querySelector('.ttsx-loading-spinner');
+    for (const progress of [0.1, 0.4, 1, 0, 0.7]) {
+      setButtonState(button, 'loading', progress);
+      expect(button.querySelector('.ttsx-loading-spinner')).toBe(spinner);
+    }
+    expect(button.getAttribute('aria-label')).toBe('Loading voice…');
+    setButtonState(button, 'playing', 0);
+    expect(button.querySelector('.ttsx-loading-spinner')).toBeNull();
+    expect(button.getAttribute('aria-label')).toBe('Pause');
+  });
+
+  it('updates large playback progress changes without recreating the ring', () => {
+    const article = modernPost(modernText('A post with words.'));
+    mountSpeakerButton(article);
+    const button = article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!;
+    setButtonState(button, 'playing', 0);
+    const ring = button.querySelector('.ttsx-progress');
+    const head = button.querySelector('.ttsx-spinner-head');
+    setButtonState(button, 'playing', 0.5);
+    setButtonState(button, 'playing', 1);
+    expect(button.querySelector('.ttsx-progress')).toBe(ring);
+    expect(head?.getAttribute('stroke-dasharray')).toBe('56.5 56.5');
+  });
+
+  it('preserves the loading button when a late header moves it out of the action bar', () => {
+    const article = modernPost(modernText('A post with words.'), false);
+    mountSpeakerButton(article);
+    const button = article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!;
+    setButtonState(button, 'loading');
+    const spinner = button.querySelector('.ttsx-loading-spinner');
+    article.insertAdjacentHTML('afterbegin', '<div class="actions"><span><button aria-label="Grok actions"></button></span><button><svg><use href="#icon-more-dots-hor"></use></svg></button></div>');
+    mountSpeakerButton(article);
+    expect(article.querySelector('.actions .ttsx-speaker-btn')).toBe(button);
+    expect(button.querySelector('.ttsx-loading-spinner')).toBe(spinner);
+    expect(button.dataset.ttsxState).toBe('loading');
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
+  });
+
+  it('reattaches the same loading button when X replaces its header row', () => {
+    const article = modernPost(modernText('A post with words.'));
+    mountSpeakerButton(article);
+    const button = article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!;
+    setButtonState(button, 'loading');
+    const spinner = button.querySelector('.ttsx-loading-spinner');
+    article.querySelector('.actions')!.outerHTML = '<div class="actions"><span><button aria-label="Grok actions"></button></span><button><svg><use href="#icon-more-dots-hor"></use></svg></button></div>';
+    expect(button.isConnected).toBe(false);
+    mountSpeakerButton(article);
+    expect(article.querySelector('.actions .ttsx-speaker-btn')).toBe(button);
+    expect(button.querySelector('.ttsx-loading-spinner')).toBe(spinner);
+    expect(button.isConnected).toBe(true);
+    expect(button.dataset.ttsxState).toBe('loading');
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
+  });
+
   it.each(['wrap-anywhere', ''])('reads the current X text layout with wrapping class "%s"', async (wrap) => {
     const article = modernPost(
       `<div dir="auto" lang="de" class="max-w-full text-lead font-normal text-primary whitespace-pre-wrap letterforms-chirp ${wrap}"><span>Ein lesbarer Beitrag.</span></div>`,

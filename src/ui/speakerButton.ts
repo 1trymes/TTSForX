@@ -93,6 +93,15 @@ let remountHandler:
 /** Buttons wired in this content-script world (dies on reload — DOM may not). */
 const wiredButtons = new WeakSet<HTMLButtonElement>();
 
+interface SpeakerAction {
+  cell: HTMLElement;
+  button: HTMLButtonElement;
+}
+
+// X can replace an action row without replacing its owning article. Keep the
+// live control so remounting does not flash idle or restart its loading state.
+let mountedActions = new WeakMap<HTMLElement, SpeakerAction>();
+
 export function registerPlayHandler(
   fn: (text: string, button: HTMLButtonElement, article: HTMLElement) => void,
 ): void {
@@ -111,6 +120,7 @@ export function registerRemountHandler(
  * clicks then do nothing until we remount.
  */
 export function clearStaleSpeakerDom(): void {
+  mountedActions = new WeakMap();
   for (const el of document.querySelectorAll('.ttsx-action, .ttsx-hold-hint, .ttsx-popover')) {
     el.remove();
   }
@@ -277,9 +287,10 @@ function createActionCell(kind: 'bar' | 'header'): {
 } {
   const cell = document.createElement('div');
   cell.className =
-    kind === 'header' ? 'ttsx-action ttsx-action--header' : 'ttsx-action';
+    kind === 'header' ? 'ttsx-action ttsx-action--header ttsx-action--entering' : 'ttsx-action ttsx-action--entering';
   cell.setAttribute('data-ttsx', 'action');
   paintTtsxRoot(cell);
+  cell.addEventListener('animationend', () => cell.classList.remove('ttsx-action--entering'), { once: true });
 
   const button = document.createElement('button');
   button.type = 'button';
@@ -460,16 +471,17 @@ function syncHeaderCell(cell: HTMLElement, grokCell: Element): void {
 }
 
 function clearSpeaker(article: HTMLElement): void {
+  mountedActions.get(article)?.cell.remove();
+  mountedActions.delete(article);
   article.querySelector('.ttsx-action')?.remove();
   article.removeAttribute(MARKED_ATTR);
 }
 
-function mountInActionBar(article: HTMLElement): HTMLButtonElement | null {
+function mountInActionBar(article: HTMLElement, action: SpeakerAction): boolean {
   const bar = findActionBar(article);
-  if (!bar) return null;
+  if (!bar) return false;
 
-  const { cell, button } = createActionCell('bar');
-  wirePress(button, article);
+  const { cell } = action;
 
   const bookmark = bar.querySelector('[data-testid="bookmark"], [data-engagement-action="bookmark"]');
   const bookmarkCell = barCellFor(bar, bookmark);
@@ -488,7 +500,7 @@ function mountInActionBar(article: HTMLElement): HTMLButtonElement | null {
       bar.appendChild(cell);
     }
   }
-  return button;
+  return true;
 }
 
 /**
@@ -514,7 +526,7 @@ export function mountSpeakerButton(article: HTMLElement): void {
 
   const header = findGrokCaretRow(article);
   const wantHeader = !!header;
-  const existing = article.querySelector<HTMLElement>('.ttsx-action');
+  const existing = article.querySelector<HTMLElement>('.ttsx-action') ?? mountedActions.get(article)?.cell;
   const btn = existing?.querySelector<HTMLButtonElement>('.ttsx-speaker-btn');
   const isHeader = !!existing?.classList.contains('ttsx-action--header');
   const correctSlot = !!existing && wantHeader === isHeader && existing.isConnected;
@@ -534,56 +546,30 @@ export function mountSpeakerButton(article: HTMLElement): void {
     return;
   }
 
-  // Same slot but needs a light rebind / re-seat next to Grok.
-  if (correctSlot && existing && article.hasAttribute(MARKED_ATTR)) {
-    paintTtsxRoot(existing);
-    if (header && isHeader) {
-      syncHeaderCell(existing, header.grokCell);
-      if (
-        existing.parentElement !== header.row ||
-        existing.nextElementSibling !== header.grokCell
-      ) {
-        header.row.insertBefore(existing, header.grokCell);
-      }
-    } else if (!header) {
-      const bar = findActionBar(article);
-      const bookmark = bar?.querySelector('[data-testid="bookmark"]');
-      const bookmarkCell = bar && bookmark ? barCellFor(bar, bookmark) : null;
-      if (bookmarkCell) {
-        syncCellLayout(existing, bookmarkCell);
-        if (existing.parentElement !== bar || existing.nextElementSibling !== bookmarkCell) {
-          bar!.insertBefore(existing, bookmarkCell);
-        }
-      }
-    }
-    const liveBtn =
-      existing.querySelector<HTMLButtonElement>('.ttsx-speaker-btn');
-    if (liveBtn) {
-      wirePress(liveBtn, article);
-      remountHandler?.(liveBtn, article);
-    }
-    return;
+  // Re-seat or reattach the same control, including its current animation.
+  const action = existing && btn
+    ? { cell: existing, button: btn }
+    : createActionCell(header ? 'header' : 'bar');
+  const { cell, button } = action;
+  if (existing && btn) {
+    cell.classList.remove('ttsx-action--entering');
+    paintTtsxRoot(cell);
+  } else {
+    existing?.remove();
   }
-
-  // Wrong slot (Grok appeared/disappeared) or wiped — rebuild.
-  existing?.remove();
-  article.removeAttribute(MARKED_ATTR);
+  cell.classList.toggle('ttsx-action--header', wantHeader);
+  wirePress(button, article);
 
   // Prefer header whenever Grok + ⋯ exist — never fall back to the action bar
   // just because of a transient layout gap (that caused the flip-flop on Home).
   if (header) {
-    const { cell, button } = createActionCell('header');
-    wirePress(button, article);
     syncHeaderCell(cell, header.grokCell);
     header.row.insertBefore(cell, header.grokCell);
-    article.setAttribute(MARKED_ATTR, '1');
-    remountHandler?.(button, article);
-    maybeShowHoldHint(button);
+  } else if (!mountInActionBar(article, action)) {
     return;
   }
 
-  const button = mountInActionBar(article);
-  if (!button) return;
+  mountedActions.set(article, action);
   article.setAttribute(MARKED_ATTR, '1');
   remountHandler?.(button, article);
   maybeShowHoldHint(button);
@@ -612,14 +598,11 @@ export function setButtonState(
 ): void {
   if (!btn?.dataset) return;
   const prev = btn.dataset.ttsxState;
-  const prevProg = btn.dataset.ttsxProgress;
   const prog = progress ?? 0;
-  // Avoid thrashing SVG when only progress ticks during play.
+  // Keep the existing ring even when progress jumps between chunks.
   if (
     prev === state &&
     (state === 'playing' || state === 'paused') &&
-    prevProg != null &&
-    Math.abs(Number(prevProg) - prog) < 0.02 &&
     btn.querySelector('.ttsx-progress')
   ) {
     const head = btn.querySelector<SVGCircleElement>('.ttsx-spinner-head');
@@ -649,7 +632,11 @@ export function setButtonState(
   } else if (state === 'loading') {
     btn.setAttribute('aria-label', 'Loading voice…');
     btn.setAttribute('title', 'Loading voice…');
-    hit.innerHTML = ICON_LOADING;
+    // Download/synthesis progress can emit many times per second. Replacing
+    // this SVG on each update restarts the CSS rotation at zero.
+    if (prev !== state || !hit.querySelector('.ttsx-loading-spinner')) {
+      hit.innerHTML = ICON_LOADING;
+    }
   } else {
     btn.setAttribute('aria-label', 'Read aloud');
     btn.setAttribute('title', 'Read aloud · hold for settings');
