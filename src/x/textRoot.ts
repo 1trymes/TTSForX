@@ -93,6 +93,16 @@ export function ownShowMoreControl(article: HTMLElement): HTMLElement | null {
   )) {
     if (!isForeignTextRoot(control, article)) return control;
   }
+  // Current X puts a localized inline button directly inside the post text,
+  // without the legacy test id. Search only owned reading roots, so quoted
+  // posts and unrelated header/engagement controls cannot be expanded.
+  for (const root of readingTextRoots(article)) {
+    if (!root.matches(SELECTORS.modernTweetText)) continue;
+    const control = root.querySelector<HTMLElement>(
+      ':scope > button[type="button"][lang].text-brand',
+    );
+    if (control) return control;
+  }
   return null;
 }
 

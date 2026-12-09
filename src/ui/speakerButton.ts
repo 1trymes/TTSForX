@@ -204,7 +204,7 @@ function showMoreControl(article: HTMLElement): HTMLElement | null {
 /**
  * X keeps the tail of long posts out of the DOM until "Show more" is
  * clicked (label is localized — Mehr anzeigen, Show more, もっと見る, …).
- * Click the stable testid and wait for the body to grow.
+ * Click the owning post's legacy or inline control and wait for the body to grow.
  */
 export async function expandTweetText(article: HTMLElement): Promise<void> {
   const btn = showMoreControl(article);

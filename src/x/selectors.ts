@@ -4,7 +4,9 @@ export const SELECTORS = {
   tweet: 'article[data-testid="tweet"], article:not([data-testid])',
   /** The post's text node(s). Quote-tweets and threads may contain several. */
   tweetText: '[data-testid="tweetText"]',
-  modernTweetText: 'div[dir="auto"].whitespace-pre-wrap.wrap-break-word',
+  // X changed wrap-break-word to wrap-anywhere; wrapping utilities are not
+  // part of the reading surface's identity.
+  modernTweetText: 'div[dir="auto"].whitespace-pre-wrap',
   showMore: '[data-testid="tweet-text-show-more-link"]',
   /** Quoted post card (exclude its text from read-aloud). */
   quoteTweet: '[data-testid="quoteTweet"]',

@@ -5,6 +5,7 @@ import { prepareTextForSpeech } from '../src/tts/prepareText';
 import { alignPreparedWordsToDom, buildDomWords } from '../src/ui/domWordMap';
 import { mountSpeakerButton, extractTweetText, registerPlayHandler, setButtonError, setButtonState } from '../src/ui/speakerButton';
 import { SELECTORS } from '../src/x/selectors';
+import { ownShowMoreControl, readingLanguage, readingTextRoots } from '../src/x/textRoot';
 
 function modernPost(body: string, header = true): HTMLElement {
   const article = document.createElement('article');
@@ -64,6 +65,59 @@ describe('X post layouts', () => {
     const article = modernPost(modernText('A reply.'), false);
     mountSpeakerButton(article);
     expect(article.querySelector('.engagement .ttsx-speaker-btn')).not.toBeNull();
+  });
+
+  it.each(['wrap-anywhere', ''])('reads the current X text layout with wrapping class "%s"', async (wrap) => {
+    const article = modernPost(
+      `<div dir="auto" lang="de" class="max-w-full text-lead font-normal text-primary whitespace-pre-wrap letterforms-chirp ${wrap}"><span>Ein lesbarer Beitrag.</span></div>`,
+    );
+    const play = vi.fn();
+    registerPlayHandler(play);
+    mountSpeakerButton(article);
+    mountSpeakerButton(article);
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
+    expect(article.querySelector('.actions .ttsx-speaker-btn')).not.toBeNull();
+    expect(readingLanguage(article)).toBe('de');
+    expect(readingTextRoots(article)).toEqual([article.querySelector('[dir="auto"]')]);
+    expect(buildDomWords(readingTextRoots(article)[0]!).map((word) => word.text)).toEqual(
+      ['Ein', 'lesbarer', 'Beitrag.'],
+    );
+    article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!.click();
+    await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(play.mock.calls[0]?.[0]).toBe('Ein lesbarer Beitrag.');
+  });
+
+  it('expands the current localized inline Show more control before playing', async () => {
+    const article = modernPost(
+      '<div dir="auto" lang="de" class="whitespace-pre-wrap wrap-anywhere"><span>Der Anfang.</span> <button type="button" lang="de" class="text-brand hover:underline">Mehr anzeigen</button></div>',
+    );
+    const more = article.querySelector<HTMLButtonElement>('button[lang="de"]')!;
+    more.addEventListener('click', () => {
+      more.parentElement!.innerHTML = '<span>Der Anfang. Und der bisher verborgene Rest.</span>';
+    });
+    expect(ownShowMoreControl(article)).toBe(more);
+    const play = vi.fn();
+    registerPlayHandler(play);
+    mountSpeakerButton(article);
+    article.querySelector<HTMLButtonElement>('.ttsx-speaker-btn')!.click();
+    await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(play.mock.calls[0]?.[0]).toBe('Der Anfang. Und der bisher verborgene Rest.');
+    expect(article.querySelectorAll('.ttsx-speaker-btn')).toHaveLength(1);
+  });
+
+  it('excludes the current nested quote and its inline Show more control', () => {
+    const quote = '<article><div dir="auto" lang="en" class="whitespace-pre-wrap wrap-anywhere"><span>Quoted words.</span> <button type="button" lang="en" class="text-brand">Show more</button></div></article>';
+    const article = modernPost(
+      '<div dir="auto" lang="de" class="whitespace-pre-wrap wrap-anywhere"><span>Eigene Worte.</span></div>' + quote,
+    );
+    expect(extractTweetText(article)).toBe('Eigene Worte.');
+    expect(readingLanguage(article)).toBe('de');
+    expect(ownShowMoreControl(article)).toBeNull();
+    const quoteOnly = modernPost(quote);
+    mountSpeakerButton(quoteOnly);
+    expect(extractTweetText(quoteOnly)).toBe('');
+    expect(ownShowMoreControl(quoteOnly)).toBeNull();
+    expect(quoteOnly.querySelector('.ttsx-speaker-btn')).toBeNull();
   });
 
   it('places Grok-authored posts beside the Grok action and plays their own text once', async () => {
