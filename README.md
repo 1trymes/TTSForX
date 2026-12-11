@@ -22,7 +22,7 @@ follow the browser's audio clock during playback.
 
 ## Install
 
-1. Download `tts-for-x-0.2.0-chrome.zip` from the
+1. Download `tts-for-x-0.3.0-chrome.zip` from the
    [latest release](https://github.com/1trymes/TTSForX/releases/latest).
 2. Extract the ZIP.
 3. Open `chrome://extensions`.
@@ -46,6 +46,14 @@ run `npm run dev`.
 
 The build check verifies the extension policy, packaged WebAssembly runtime,
 icons, and WebGPU-only inference setup.
+
+## Releases
+
+Changes are listed in the [changelog](CHANGELOG.md). Any change to the shipped
+extension must bump the version in `package.json`, add a changelog section, and
+update the download name above; `npm run check:release` and CI enforce this.
+When CI passes on main with a new version, the Release workflow builds the ZIP
+and publishes the GitHub release automatically.
 
 ## Privacy and licenses
 

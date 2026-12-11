@@ -1,6 +1,6 @@
 {
   "name": "tts-for-x",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read posts on X aloud with local Supertonic 3 speech and synchronized captions.",
   "keywords": [
     "chrome-extension",
@@ -20,6 +20,7 @@
     "build": "wxt build && node scripts/verify-build.mjs chrome",
     "build:firefox": "wxt build -b firefox && node scripts/verify-build.mjs firefox",
     "verify:build": "node scripts/verify-build.mjs chrome",
+    "check:release": "node scripts/check-release.mjs",
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
     "test": "node ./node_modules/vitest/vitest.mjs run --reporter=verbose",

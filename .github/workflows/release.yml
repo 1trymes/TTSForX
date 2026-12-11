@@ -1,0 +1,89 @@
+name: Release
+
+# Publishes a GitHub release whenever main carries a package.json version
+# that has not been released yet. CI must pass first.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.version.outputs.exists == 'false'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Use the lockfile npm version
+        if: steps.version.outputs.exists == 'false'
+        run: npm install --global npm@11.6.0
+
+      - name: Install dependencies
+        if: steps.version.outputs.exists == 'false'
+        run: npm ci
+
+      - name: Verify release metadata
+        if: steps.version.outputs.exists == 'false'
+        run: npm run check:release
+
+      - name: Build and package
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          npm run build
+          npm run zip
+          test -f ".output/tts-for-x-${{ steps.version.outputs.version }}-chrome.zip"
+
+      - name: Publish release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          node scripts/check-release.mjs --notes > release-notes.md
+          gh release create "v$VERSION" \
+            ".output/tts-for-x-$VERSION-chrome.zip" \
+            --target "$TARGET" \
+            --title "TTSForX $VERSION" \
+            --notes-file release-notes.md \
+            --latest

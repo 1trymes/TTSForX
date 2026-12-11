@@ -109,7 +109,6 @@ export default defineConfig({
   manifest: ({ browser }) => ({
     name: 'TTSForX',
     description: 'Read posts on X aloud with local speech and synchronized captions.',
-    version: '0.2.0',
     minimum_chrome_version: browser === 'firefox' ? undefined : '113',
     icons: {
       16: 'icons/ttsforx-16.png',
